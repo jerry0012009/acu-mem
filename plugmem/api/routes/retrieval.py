@@ -16,6 +16,7 @@ from plugmem.api.schemas import (
     RetrieveRequest,
     RetrieveResponse,
 )
+from plugmem.clients.acu import ACUInferenceError, acu_request_worker
 from plugmem.clients.llm import with_phase
 from plugmem.graph_manager import GraphManager
 
@@ -33,7 +34,7 @@ def _write_audit(
     mode: str,
     n_messages: int,
 ) -> None:
-    """Best-effort audit write — never breaks the recall path."""
+    """Write recall audit and surface ACU inference failures."""
     try:
         with api_lock:
             graph.storage.add_recall(
@@ -54,6 +55,8 @@ def _write_audit(
                 selected_procedural_ids=audit.get("selected_procedural_ids", []),
                 n_messages=n_messages,
             )
+    except ACUInferenceError:
+        raise
     except Exception:
         # Don't let an audit-log failure break a working recall.
         pass
@@ -125,6 +128,7 @@ def _parse_value_funcs(body: Union[RetrieveRequest, ReasonRequest]):
 
 
 @router.post("/{graph_id}/retrieve", response_model=RetrieveResponse)
+@acu_request_worker
 def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     graph = _get_graph(graph_id)
 
@@ -164,6 +168,7 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
 
 
 @router.post("/{graph_id}/reason", response_model=ReasonResponse)
+@acu_request_worker
 def reason(graph_id: str, body: ReasonRequest) -> ReasonResponse:
     graph = _get_graph(graph_id)
 
@@ -210,6 +215,7 @@ def reason(graph_id: str, body: ReasonRequest) -> ReasonResponse:
 
 
 @router.post("/{graph_id}/consolidate", response_model=ConsolidateResponse)
+@acu_request_worker
 def consolidate(graph_id: str, body: ConsolidateRequest) -> ConsolidateResponse:
     graph = _get_graph(graph_id)
 

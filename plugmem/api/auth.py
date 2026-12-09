@@ -1,13 +1,179 @@
 """API key authentication middleware."""
 from __future__ import annotations
 
+import json
+import re
+from hashlib import sha256
+from hmac import compare_digest
+
+from anyio import to_thread
 from fastapi import Depends, HTTPException, Security, status
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
 
-from plugmem.api.dependencies import get_config
+from plugmem.api.dependencies import get_acu_ledger, get_config
+from plugmem.clients.acu import ACURelay, ACURequest, current_acu_request, require_acu_request
+from plugmem.clients.acu_state import matches_secret
 from plugmem.config import PlugMemConfig
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+_bearer_header = re.compile(rb"Bearer ((?:sk-)?[A-Za-z0-9]{48})", re.IGNORECASE)
+_uuid4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+_inference_path = re.compile(r"/api/v1/(?:extract|graphs/[^/]+/(?:memories|retrieve|reason|recall_trace|consolidate))")
+_receipt_path = re.compile(rf"/api/v1/acu/operations/({_uuid4})/steps/([1-9][0-9]{{0,8}})")
+_max_operation_bytes = 16 * 1024 * 1024
+
+
+def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
+    if matches_secret(raw, bearer, service_key):
+        return True
+    try:
+        decoded = json.dumps(json.loads(raw), ensure_ascii=True).encode("ascii")
+    except (ValueError, RecursionError):
+        return False
+    return matches_secret(decoded, bearer, service_key)
+
+
+class ACURequestMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/v1/"):
+            await self.app(scope, receive, send)
+            return
+        config = get_config().acu
+        if config is None or scope["path"] == "/api/v1/health":
+            await self.app(scope, receive, send)
+            return
+        if scope["path"].startswith("/api/v1/demo/"):
+            await JSONResponse({"detail": "Demo unavailable in ACU mode"}, status_code=404)(scope, receive, send)
+            return
+
+        headers = scope.get("headers", [])
+        keys = [value for name, value in headers if name == b"x-api-key"]
+        authorization = [value for name, value in headers if name == b"authorization"]
+        tenant = None
+        if len(keys) == 1:
+            for name, key in config.tenant_keys.items():
+                if compare_digest(keys[0], key.encode("ascii")):
+                    tenant = name
+        bearer = _bearer_header.fullmatch(authorization[0]) if len(authorization) == 1 else None
+        if tenant is None or bearer is None:
+            await JSONResponse(
+                {"detail": "A tenant API key and caller ACU bearer token are required"}, status_code=401,
+            )(scope, receive, send)
+            return
+
+        caller = "sk-" + bearer[1][-48:].decode("ascii")
+        if compare_digest(config.service_key.removeprefix("sk-"), caller[3:]):
+            await JSONResponse({"detail": "A distinct caller ACU Token is required"}, status_code=401)(scope, receive, send)
+            return
+        request = ACURequest(tenant=tenant, bearer=caller)
+        marker = current_acu_request.set(request)
+        sanitized_scope = {**scope, "headers": [
+            (name, value) for name, value in headers
+            if name not in {b"authorization", b"x-api-key", b"idempotency-key"} and not name.startswith(b"x-acu-")
+        ]}
+
+        async def send_without_credentials(message):
+            if message["type"] == "http.response.start":
+                request.revoke()
+                message = {**message, "headers": [
+                    (name, value) for name, value in message.get("headers", []) if name != b"cache-control"
+                ] + [(b"cache-control", b"no-store")]}
+            await send(message)
+
+        try:
+            receipt = _receipt_path.fullmatch(scope["path"]) if scope["method"] == "GET" else None
+            if receipt:
+                ledger = get_acu_ledger(config.state_path)
+                caller_mac = ledger.caller_mac(config.service_key, tenant, caller)
+                step = int(receipt[2])
+                call_key = await to_thread.run_sync(ledger.find_step, (tenant, receipt[1]), caller_mac, step)
+                if call_key is None:
+                    response = JSONResponse({"detail": "ACU model step unavailable"}, status_code=404)
+                else:
+                    result = await to_thread.run_sync(ACURelay(config).receipt, caller, call_key)
+                    response = JSONResponse(result)
+                await response(sanitized_scope, receive, send_without_credentials)
+                return
+            if scope["method"] == "POST" and _inference_path.fullmatch(scope["path"]):
+                await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers)
+            else:
+                await self.app(sanitized_scope, receive, send_without_credentials)
+        finally:
+            request.revoke()
+            current_acu_request.reset(marker)
+
+    async def run_operation(self, scope, receive, send, config, request, headers):
+        ids = [value.decode("ascii", errors="replace") for name, value in headers if name == b"idempotency-key"]
+        if len(ids) != 1 or not re.fullmatch(_uuid4, ids[0]) or scope.get("query_string"):
+            await JSONResponse({"detail": "Use one lowercase UUIDv4 Idempotency-Key and no query string"},
+                               status_code=400)(scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > _max_operation_bytes:
+                await JSONResponse({"detail": "ACU operation input is too large"}, status_code=413)(scope, receive, send)
+                return
+            if not message.get("more_body"):
+                break
+        raw = bytes(body)
+        bearer = request.bearer
+        if _json_contains_secret(raw, bearer, config.service_key):
+            await JSONResponse({"detail": "Credentials belong in authentication headers"}, status_code=400)(scope, receive, send)
+            return
+        ledger = get_acu_ledger(config.state_path)
+        operation = (request.tenant, ids[0])
+        request_hash = sha256(b"POST\n" + scope["path"].encode("utf-8") + b"\n" + raw).digest()
+        caller_mac = ledger.caller_mac(config.service_key, request.tenant, bearer)
+        state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash)
+        if state == "conflict":
+            await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)
+            return
+        if state == "existing":
+            response = Response(result, media_type="application/json") if result is not None else JSONResponse({
+                "detail": "ACU operation was already reserved and its result is unavailable",
+                "state": "operation_result_unavailable", "step_count": step_count,
+            }, status_code=409)
+            await response(scope, receive, send)
+            return
+
+        request.ledger = ledger
+        request.operation_id = ids[0]
+        delivered = False
+        response_start = None
+
+        async def receive_body():
+            nonlocal delivered
+            if delivered:
+                return await receive()
+            delivered = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+
+        async def checkpoint_response(message):
+            nonlocal response_start
+            if message["type"] == "http.response.start":
+                request.revoke()
+                if message["status"] == 200:
+                    response_start = message
+                    return
+            if message["type"] == "http.response.body" and response_start is not None:
+                result = message.get("body", b"")
+                if message.get("more_body") or _json_contains_secret(result, bearer, config.service_key):
+                    raise RuntimeError("ACU operation response could not be checkpointed safely")
+                if len(result) <= _max_operation_bytes:
+                    await to_thread.run_sync(ledger.complete, operation, result)
+                await send(response_start)
+                response_start = None
+            await send(message)
+
+        await self.app(scope, receive_body, checkpoint_response)
 
 
 async def require_api_key(
@@ -19,6 +185,9 @@ async def require_api_key(
     If ``config.api_key`` is ``None`` or empty, authentication is disabled
     and all requests are allowed through.
     """
+    if config.acu:
+        require_acu_request()
+        return
     if not config.api_key:
         return
     if api_key != config.api_key:

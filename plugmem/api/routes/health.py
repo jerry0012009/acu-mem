@@ -6,7 +6,7 @@ import logging
 from fastapi import APIRouter, Depends
 
 from plugmem import __version__
-from plugmem.api.dependencies import get_config, get_embedder, get_graph_manager, get_llm
+from plugmem.api.dependencies import get_chroma_client, get_config, get_embedder, get_graph_manager, get_llm
 from plugmem.api.schemas import HealthResponse
 
 logger = logging.getLogger(__name__)
@@ -35,9 +35,10 @@ async def health_check() -> HealthResponse:
 
     chroma_ok = False
     try:
-        gm = get_graph_manager(cfg)
-        # Verify ChromaDB connection by listing graphs
-        gm.list_graphs()
+        if cfg.acu:
+            get_chroma_client(cfg).heartbeat()
+        else:
+            get_graph_manager(cfg).list_graphs()
         chroma_ok = True
     except Exception:
         logger.debug("ChromaDB health check failed", exc_info=True)

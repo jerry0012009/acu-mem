@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from plugmem.api.auth import require_api_key
 from plugmem.api.dependencies import get_embedder, get_graph_manager, get_llm
 from plugmem.api.schemas import MemoryInsertRequest, MemoryInsertResponse
+from plugmem.clients.acu import acu_request_worker
 from plugmem.core.memory import Memory
 from plugmem.graph_manager import GraphManager
 
@@ -20,6 +21,7 @@ def _manager() -> GraphManager:
 
 
 @router.post("/{graph_id}/memories", response_model=MemoryInsertResponse)
+@acu_request_worker
 def insert_memories(graph_id: str, body: MemoryInsertRequest) -> MemoryInsertResponse:
     gm = _manager()
 

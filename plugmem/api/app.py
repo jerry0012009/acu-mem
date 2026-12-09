@@ -6,11 +6,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from plugmem import __version__
+from plugmem.api.auth import ACURequestMiddleware
+from plugmem.api.dependencies import get_acu_ledger, get_config
 from plugmem.api.routes import demo, inspector, extract, graphs, health, memories, retrieval
+from plugmem.clients.acu import ACUInferenceError
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +27,7 @@ class RequestLoggingMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope["path"].startswith("/api/v1"):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/v1") or get_config().acu:
             await self.app(scope, receive, send)
             return
 
@@ -33,7 +36,6 @@ class RequestLoggingMiddleware:
         import json
         from datetime import datetime, timezone
         from plugmem.api.logging_ctx import RequestContextLog, current_log_ctx, get_process_memory_mb, get_directory_size_mb
-        from plugmem.api.dependencies import get_config
 
         # 1. Extract/generate Task ID
         headers = dict(scope.get("headers", []))
@@ -111,6 +113,9 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        config = get_config()
+        if config.acu:
+            get_acu_ledger(config.acu.state_path)
         logger.info("PlugMem service v%s starting", __version__)
         yield
 
@@ -122,6 +127,11 @@ def create_app() -> FastAPI:
     )
 
     app.add_middleware(RequestLoggingMiddleware)
+    app.add_middleware(ACURequestMiddleware)
+
+    @app.exception_handler(ACUInferenceError)
+    async def acu_inference_error(request, exc: ACUInferenceError):
+        return JSONResponse({"detail": str(exc), **exc.recovery}, status_code=exc.status)
 
     # Mount route modules under /api/v1
     app.include_router(health.router, prefix="/api/v1")

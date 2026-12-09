@@ -19,6 +19,8 @@
 // On error, we log to stderr and exit 0 — failing the hook would block
 // the user's session, which is worse than missing a memory write.
 
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { createCore, type CoreCallbacks } from "@plugmem/coding-core";
 
 import {
@@ -32,6 +34,7 @@ import {
 } from "../normalize.js";
 import { injectionToStdout } from "../respond.js";
 import { DiskSessionState } from "../state.js";
+import { handleClientEvent, handleNativeHook, isManagedMode } from "../lifecycle.js";
 
 export async function runHook(
   stdinJson: string,
@@ -45,9 +48,18 @@ export async function runHook(
     return { stdout: null, exitCode: 0 };
   }
 
-  if (!payload.hook_event_name) {
+  if (!payload?.hook_event_name) {
     debug("missing hook_event_name");
     return { stdout: null, exitCode: 0 };
+  }
+
+  if (!core && isManagedMode()) {
+    try {
+      return { stdout: await handleNativeHook("claude-code", payload), exitCode: 0 };
+    } catch {
+      debug("managed hook failed");
+      return { stdout: null, exitCode: 0 };
+    }
   }
 
   const callbacks = core ?? buildCore();
@@ -142,7 +154,7 @@ async function maybeCleanupState(payload: CCStdinPayload): Promise<void> {
 }
 
 // Run when invoked as a CLI (not when imported for testing).
-const isMain = import.meta.url === `file://${process.argv[1]}`;
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
 if (isMain) {
   let buf = "";
   process.stdin.setEncoding("utf8");
@@ -150,14 +162,33 @@ if (isMain) {
     buf += chunk;
   });
   process.stdin.on("end", () => {
-    runHook(buf)
+    dispatch(buf, process.argv.slice(2))
       .then(({ stdout, exitCode }) => {
         if (stdout) process.stdout.write(stdout);
-        process.exit(exitCode);
+        process.exitCode = exitCode;
       })
       .catch((err) => {
         debug(`top-level catch: ${(err as Error).message}`);
         process.exit(0);
       });
   });
+}
+
+async function dispatch(input: string, args: string[]) {
+  try {
+    if (args[0] === "--codex") {
+      return { stdout: await handleNativeHook("codex", JSON.parse(input)), exitCode: 0 };
+    }
+    if (args[0] === "--event" || args[0] === "--prepare") {
+      const harness = args[1];
+      if (harness !== "claude-code" && harness !== "codex" && harness !== "custom") throw new TypeError("Invalid harness");
+      const result = await handleClientEvent(harness, JSON.parse(input), args[0] === "--prepare");
+      return { stdout: result ? JSON.stringify(result) : null, exitCode: 0 };
+    }
+    if (args[0] === "--managed-only" && !isManagedMode()) return { stdout: null, exitCode: 0 };
+    return runHook(input);
+  } catch {
+    debug("lifecycle dispatch failed");
+    return { stdout: null, exitCode: args[0] === "--event" || args[0] === "--prepare" ? 1 : 0 };
+  }
 }

@@ -2,6 +2,8 @@
 
 Claude Code plugin for PlugMem cross-session memory.
 
+For root-task boundaries and caller-billed ACU setup, see [Coding client lifecycle](../design_docs/coding-client-lifecycle.md).
+
 The agent learns project conventions, debugging recipes, and personal
 preferences from your sessions and recalls them at the start of future
 sessions — like a self-writing CLAUDE.md.

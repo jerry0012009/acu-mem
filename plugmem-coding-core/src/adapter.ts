@@ -2,7 +2,7 @@
 // (Claude Code, OpenCode, OpenClaw) normalizes its native events into
 // these shapes and calls the matching CoreCallbacks method.
 
-export type Harness = "claude-code" | "opencode" | "openclaw";
+export type Harness = "claude-code" | "codex" | "opencode" | "openclaw" | "custom";
 
 export interface SessionStartEvent {
   harness: Harness;

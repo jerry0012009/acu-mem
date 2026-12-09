@@ -132,13 +132,17 @@ export async function doRecall(
     return null;
   }
 
-  const text = formatVariables(response.variables);
+  return renderRecall(response.variables, p.charCap, p.blockTitle, p.graphId);
+}
+
+export function renderRecall(variables: Record<string, unknown>, charCap: number, blockTitle: string, graphId: string): ContextInjection | null {
+  const text = formatVariables(variables);
   if (!text) return null;
 
-  const capped = capChars(text, p.charCap);
+  const capped = capChars(text, charCap);
   return {
     role: "system",
-    text: formatBlock(p.blockTitle, p.graphId, capped),
+    text: formatBlock(blockTitle, graphId, capped),
   };
 }
 

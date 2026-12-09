@@ -112,6 +112,9 @@ cp src/webarena_patch/openai_utils.py src/webarena/llms/providers/openai_utils.p
 ```
 
 ## Quick Start
+
+For the persistent API with per-caller ACU billing, see [ACU service configuration](design_docs/acu-caller-billing.md) and [coding client lifecycle](design_docs/coding-client-lifecycle.md).
+
 1. Export Parameters
 ```bash
 export OPENAI_API_KEY=<your_openai_api_key>

@@ -9,3 +9,4 @@ export {
   type CCStdinPayload,
 } from "./normalize.js";
 export { injectionToStdout } from "./respond.js";
+export { handleClientEvent, handleNativeHook, type ClientInput } from "./lifecycle.js";

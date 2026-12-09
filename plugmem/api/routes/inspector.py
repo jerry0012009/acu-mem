@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from plugmem.api.auth import require_api_key
+from plugmem.clients.acu import ACUInferenceError, acu_request_worker
 from plugmem.api.dependencies import get_graph_manager
 from plugmem.api.schemas import (
     NodeDetailResponse,
@@ -252,7 +253,8 @@ async def get_node_detail(graph_id: str, node_type: str, node_id: int) -> NodeDe
 
 
 @router.post("/{graph_id}/recall_trace", response_model=RecallTraceResponse)
-async def recall_trace(graph_id: str, body: RecallTraceRequest) -> RecallTraceResponse:
+@acu_request_worker
+def recall_trace(graph_id: str, body: RecallTraceRequest) -> RecallTraceResponse:
     """Run the retrieval pipeline with full instrumentation.
 
     Without ``auto_plan=true`` the LLM is not called — sensible defaults are
@@ -273,11 +275,13 @@ async def recall_trace(graph_id: str, body: RecallTraceRequest) -> RecallTraceRe
             next_subgoal=body.next_subgoal,
             auto_plan=body.auto_plan,
         )
+    except ACUInferenceError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"recall failed: {exc}") from exc
 
     # Audit the trace call so it shows up in the Sessions view alongside
-    # /retrieve and /reason. Best-effort — never fails the response.
+    # /retrieve and /reason.
     try:
         from datetime import datetime, timezone
 
@@ -299,6 +303,8 @@ async def recall_trace(graph_id: str, body: RecallTraceRequest) -> RecallTraceRe
             selected_procedural_ids=(result.get("selected") or {}).get("procedural_ids", []) or [],
             n_messages=len(result.get("rendered_prompt") or []),
         )
+    except ACUInferenceError:
+        raise
     except Exception:
         pass
 

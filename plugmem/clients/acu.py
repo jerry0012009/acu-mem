@@ -1,0 +1,193 @@
+"""Request-scoped access to New API's private acu-mem ingress."""
+from __future__ import annotations
+
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import partial, wraps
+import json
+import re
+from typing import Callable, ParamSpec, TypeVar
+
+import requests
+from anyio import get_current_task, to_thread
+from anyio.from_thread import check_cancelled
+
+from plugmem.clients.acu_state import ACULedger, matches_secret
+from plugmem.clients.embedding import EmbeddingClient
+from plugmem.clients.llm import LLMClient
+from plugmem.config import ACUConfig
+
+
+class ACUInferenceError(RuntimeError):
+    def __init__(self, status: int, detail: str, **recovery):
+        super().__init__(detail)
+        self.status = status
+        self.recovery = recovery
+
+
+@dataclass
+class ACURequest:
+    tenant: str
+    bearer: str | None = field(repr=False)
+    task_id: int = field(default_factory=lambda: get_current_task().id)
+    operation_id: str | None = None
+    ledger: ACULedger | None = None
+    step: int = 0
+
+    def revoke(self) -> None:
+        self.bearer = None
+
+
+current_acu_request: ContextVar[ACURequest | None] = ContextVar("current_acu_request", default=None)
+_acu_worker: ContextVar[ACURequest | None] = ContextVar("acu_request_worker", default=None)
+_Parameters = ParamSpec("_Parameters")
+_Result = TypeVar("_Result")
+
+
+def require_acu_request(*, for_inference: bool = False) -> ACURequest:
+    request = current_acu_request.get()
+    if request is None or request.bearer is None:
+        raise ACUInferenceError(401, "An active caller ACU credential is required")
+    try:
+        task_id = get_current_task().id
+    except RuntimeError:
+        if for_inference and _acu_worker.get() is not request:
+            raise ACUInferenceError(401, "An active caller ACU credential is required") from None
+        check_cancelled()
+    else:
+        if task_id != request.task_id:
+            raise ACUInferenceError(401, "An active caller ACU credential is required")
+    return request
+
+
+def acu_request_worker(handler: Callable[_Parameters, _Result]):
+    @wraps(handler)
+    async def run(*args: _Parameters.args, **kwargs: _Parameters.kwargs) -> _Result:
+        invoke = partial(handler, *args, **kwargs)
+        if current_acu_request.get() is None:
+            return await to_thread.run_sync(invoke)
+        request = require_acu_request()
+
+        def run_in_request():
+            marker = _acu_worker.set(request)
+            try:
+                return invoke()
+            finally:
+                _acu_worker.reset(marker)
+
+        return await to_thread.run_sync(run_in_request)
+
+    return run
+
+
+class ACURelay:
+    def __init__(self, config: ACUConfig):
+        self._config = config
+
+    def _headers(self, bearer: str) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {bearer}",
+            "X-ACU-Mem-Service-Key": self._config.service_key,
+        }
+
+    def receipt(self, bearer: str, call_key: str) -> dict:
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(
+                    f"{self._config.base_url}/model-calls/{call_key}", headers=self._headers(bearer),
+                    allow_redirects=False, timeout=5,
+                )
+                if response.status_code == 200:
+                    data = response.json()
+                    if isinstance(data, dict):
+                        request_id = data.get("request_id")
+                        state = data.get("state")
+                        if (
+                            isinstance(request_id, str)
+                            and re.fullmatch(r"acu-mem-[A-Za-z0-9_-]{1,100}", request_id)
+                            and not matches_secret(request_id.encode("ascii"), bearer, self._config.service_key)
+                            and state in ("unknown", "pending", "completed")
+                        ):
+                            return {"state": state, "request_id": request_id, "result_available": False}
+        except (requests.RequestException, ValueError):
+            pass
+        return {"state": "unknown", "result_available": False}
+
+    def post(self, path: str, payload: dict, timeout: int, decode: Callable[[dict], _Result]) -> _Result:
+        request = require_acu_request(for_inference=True)
+        bearer = request.bearer
+        if bearer is None or request.operation_id is None or request.ledger is None:
+            raise ACUInferenceError(409, "An active ACU operation reservation is required")
+        wire_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if matches_secret(wire_payload, bearer, self._config.service_key):
+            raise ACUInferenceError(400, "Credentials belong in authentication headers")
+        request.step += 1
+        call_key = request.ledger.reserve_step((request.tenant, request.operation_id), request.step, path, wire_payload)
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    f"{self._config.base_url}/{path}", data=wire_payload,
+                    headers={**self._headers(bearer), "Content-Type": "application/json", "Idempotency-Key": call_key},
+                    allow_redirects=False, timeout=timeout,
+                )
+                if response.status_code in (401, 402, 403, 429):
+                    raise ACUInferenceError(response.status_code, "ACU rejected the inference request")
+                if response.status_code == 200:
+                    result = response.json()
+                    if isinstance(result, dict) and not matches_secret(
+                        json.dumps(result, ensure_ascii=False).encode("utf-8"), bearer, self._config.service_key,
+                    ):
+                        return decode(result)
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+            pass
+        receipt = self.receipt(bearer, call_key)
+        detail = "ACU inference result unavailable. Billing outcome is unknown or pending."
+        if receipt["state"] == "completed":
+            detail = "ACU settlement is confirmed and the inference result is unavailable."
+        raise ACUInferenceError(502, detail, step=request.step, receipt=receipt)
+
+
+class ACULLMClient(LLMClient):
+    def __init__(self, relay: ACURelay, model: str):
+        self._relay = relay
+        self.model = model
+
+    def complete(self, messages, temperature=0, top_p=1.0, max_tokens=4096) -> str:
+        def decode(result: dict) -> str:
+            content = result["choices"][0]["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError("Invalid ACU chat response")
+            return content.strip()
+
+        return self._relay.post("chat/completions", {
+            "model": self.model, "messages": messages, "temperature": temperature,
+            "top_p": top_p, "max_tokens": max_tokens,
+        }, timeout=60, decode=decode)
+
+
+class ACUEmbeddingClient(EmbeddingClient):
+    def __init__(self, relay: ACURelay, model: str, max_text_len: int):
+        self._relay = relay
+        self.model = model
+        self._max_text_len = max_text_len
+
+    def embed(self, text: str) -> list[float]:
+        return self._embed(text[:self._max_text_len], count=1, timeout=60)[0]
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return self._embed([text[:self._max_text_len] for text in texts], count=len(texts), timeout=120)
+
+    def _embed(self, inputs: str | list[str], count: int, timeout: int) -> list[list[float]]:
+        def decode(result: dict) -> list[list[float]]:
+            rows = sorted(result["data"], key=lambda item: item["index"])
+            if [row["index"] for row in rows] == list(range(count)):
+                vectors = [row["embedding"] for row in rows]
+                if all(isinstance(vector, list) and vector for vector in vectors):
+                    return vectors
+            raise ValueError("Invalid ACU embedding response")
+
+        return self._relay.post("embeddings", {"model": self.model, "input": inputs}, timeout=timeout, decode=decode)

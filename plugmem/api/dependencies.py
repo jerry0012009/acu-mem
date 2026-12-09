@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 
 import chromadb
 
+from plugmem.clients.acu import ACUEmbeddingClient, ACULLMClient, ACURelay, require_acu_request
+from plugmem.clients.acu_state import ACULedger
 from plugmem.clients.embedding import (
     EmbeddingClient,
     HTTPEmbeddingClient,
@@ -16,20 +19,31 @@ from plugmem.clients.embedding import (
 )
 from plugmem.clients.llm import LLMClient, OpenAICompatibleLLMClient
 from plugmem.clients.llm_router import LLMRouter
-from plugmem.config import PlugMemConfig
+from plugmem.config import ACUConfig, PlugMemConfig
 from plugmem.graph_manager import GraphManager
-import threading
-
-api_lock = threading.Lock()
-
 from plugmem.storage.chroma import ChromaStorage
 
 logger = logging.getLogger(__name__)
+api_lock = threading.Lock()
+_manager_lock = threading.Lock()
 
 
 @lru_cache
 def get_config() -> PlugMemConfig:
     """Build config from environment variables."""
+    mode = os.getenv("PLUGMEM_INFERENCE_MODE", "legacy")
+    if mode not in {"legacy", "acu"}:
+        raise ValueError("PLUGMEM_INFERENCE_MODE must be legacy or acu")
+    acu = None
+    if mode == "acu":
+        acu = ACUConfig.parse(
+            os.getenv("ACU_NEW_API_BASE_URL", ""),
+            os.getenv("ACU_LLM_MODEL", ""),
+            os.getenv("ACU_EMBEDDING_MODEL", ""),
+            os.getenv("PLUGMEM_ACU_TENANT_KEYS", ""),
+            os.getenv("ACU_MEM_SERVICE_KEY", ""),
+            os.getenv("PLUGMEM_ACU_STATE_PATH", ""),
+        )
     return PlugMemConfig(
         llm_base_url=os.getenv("LLM_BASE_URL", ""),
         llm_api_key=os.getenv("LLM_API_KEY", ""),
@@ -47,12 +61,19 @@ def get_config() -> PlugMemConfig:
         llm_top_p=float(os.getenv("LLM_TOP_P", "1.0")),
         llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "4096")),
         embedding_max_text_len=int(os.getenv("EMBEDDING_MAX_TEXT_LEN", "8192")),
+        acu=acu,
     )
 
 
 _llm_client: LLMClient | LLMRouter | None = None
 _embedding_client: EmbeddingClient | None = None
 _graph_manager: GraphManager | None = None
+_acu_graph_managers: dict[str, GraphManager] = {}
+
+
+@lru_cache
+def get_acu_ledger(path: str) -> ACULedger:
+    return ACULedger(path)
 
 
 def get_llm(config: PlugMemConfig | None = None) -> LLMClient | LLMRouter:
@@ -63,9 +84,10 @@ def get_llm(config: PlugMemConfig | None = None) -> LLMClient | LLMRouter:
     :class:`OpenAICompatibleLLMClient` built from env vars is returned.
     """
     global _llm_client
+    cfg = config or get_config()
+    if cfg.acu:
+        return ACULLMClient(ACURelay(cfg.acu), cfg.acu.llm_model)
     if _llm_client is None:
-        cfg = config or get_config()
-
         llm_config_path = os.getenv("LLM_CONFIG_PATH", "")
         if llm_config_path and Path(llm_config_path).is_file():
             _llm_client = LLMRouter.from_yaml(llm_config_path)
@@ -96,10 +118,12 @@ def get_embedder(config: PlugMemConfig | None = None) -> EmbeddingClient:
        only — not semantically meaningful).
     """
     global _embedding_client
+    cfg = config or get_config()
+    if cfg.acu:
+        return ACUEmbeddingClient(ACURelay(cfg.acu), cfg.acu.embedding_model, cfg.embedding_max_text_len)
     if _embedding_client is not None:
         return _embedding_client
 
-    cfg = config or get_config()
     openai_key = os.getenv("OPENAI_API_KEY", "")
 
     if cfg.embedding_model == "nvidia/NV-Embed-v2" and not cfg.embedding_base_url:
@@ -153,34 +177,35 @@ def get_embedder(config: PlugMemConfig | None = None) -> EmbeddingClient:
     return _embedding_client
 
 
+def get_chroma_client(config: PlugMemConfig):
+    if config.chroma_mode == "http":
+        return chromadb.HttpClient(host=config.chroma_host, port=config.chroma_port)
+    if config.chroma_mode == "ephemeral":
+        return chromadb.EphemeralClient()
+    return chromadb.PersistentClient(path=config.chroma_path)
+
+
+def _build_graph_manager(config: PlugMemConfig, collection_prefix: str = "") -> GraphManager:
+    embedder = get_embedder(config)
+    storage = ChromaStorage(
+        client=get_chroma_client(config),
+        embedding_function=PlugMemEmbeddingFunction(embedder),
+        collection_prefix=collection_prefix,
+    )
+    return GraphManager(storage=storage, llm=get_llm(config), embedder=embedder)
+
+
 def get_graph_manager(config: PlugMemConfig | None = None) -> GraphManager:
     global _graph_manager
+    cfg = config or get_config()
+    if cfg.acu:
+        tenant = require_acu_request().tenant
+        with _manager_lock:
+            if tenant not in _acu_graph_managers:
+                _acu_graph_managers[tenant] = _build_graph_manager(cfg, collection_prefix=f"acu-{tenant}_")
+            return _acu_graph_managers[tenant]
     if _graph_manager is None:
-        cfg = config or get_config()
-
-        # ChromaDB client
-        if cfg.chroma_mode == "http":
-            chroma_client = chromadb.HttpClient(host=cfg.chroma_host, port=cfg.chroma_port)
-        elif cfg.chroma_mode == "ephemeral":
-            chroma_client = chromadb.EphemeralClient()
-        else:
-            chroma_client = chromadb.PersistentClient(path=cfg.chroma_path)
-
-        embedder = get_embedder(cfg)
-        embed_fn = PlugMemEmbeddingFunction(embedder)
-
-        storage = ChromaStorage(
-            client=chroma_client,
-            embedding_function=embed_fn,
-            embedding_client=embedder,
-        )
-        llm = get_llm(cfg)
-
-        _graph_manager = GraphManager(
-            storage=storage,
-            llm=llm,
-            embedder=embedder,
-        )
+        _graph_manager = _build_graph_manager(cfg)
     return _graph_manager
 
 
@@ -190,4 +215,5 @@ def reset_singletons() -> None:
     _llm_client = None
     _embedding_client = None
     _graph_manager = None
+    _acu_graph_managers.clear()
     get_config.cache_clear()

@@ -17,10 +17,6 @@ logger = logging.getLogger(__name__)
 NODE_TYPES = ("semantic", "procedural", "tag", "subgoal", "episodic")
 
 
-def _collection_name(graph_id: str, node_type: str) -> str:
-    return f"{graph_id}_{node_type}"
-
-
 def _to_list(v: Any) -> Optional[List[float]]:
     """Convert numpy arrays or lists to plain float lists for ChromaDB."""
     if v is None:
@@ -54,8 +50,10 @@ class ChromaStorage:
         client: chromadb.ClientAPI,
         embedding_function=None,
         embedding_client=None,
+        collection_prefix: str = "",
     ):
         self._client = client
+        self._collection_prefix = collection_prefix
         # Build embedding function: prefer explicit, then wrap client, else None
         if embedding_function is not None:
             self._embedding_fn = embedding_function
@@ -69,10 +67,13 @@ class ChromaStorage:
     # Graph lifecycle
     # ------------------------------------------------------------------ #
 
+    def _collection_name(self, graph_id: str, node_type: str) -> str:
+        return f"{self._collection_prefix}{graph_id}_{node_type}"
+
     def create_graph(self, graph_id: str) -> None:
         """Create 5 collections for a new memory graph."""
         for node_type in NODE_TYPES:
-            name = _collection_name(graph_id, node_type)
+            name = self._collection_name(graph_id, node_type)
             self._client.get_or_create_collection(
                 name=name,
                 metadata={"hnsw:space": "cosine"},
@@ -84,11 +85,11 @@ class ChromaStorage:
         """Delete all collections for a memory graph (incl. recall audit)."""
         for node_type in NODE_TYPES:
             try:
-                self._client.delete_collection(_collection_name(graph_id, node_type))
+                self._client.delete_collection(self._collection_name(graph_id, node_type))
             except Exception:
                 pass
         try:
-            self._client.delete_collection(f"{graph_id}_recall_audit")
+            self._client.delete_collection(self._collection_name(graph_id, "recall_audit"))
         except Exception:
             pass
 
@@ -107,6 +108,9 @@ class ChromaStorage:
                     col_name = col.name
                 except (AttributeError, NotImplementedError):
                     col_name = str(col)
+            if not col_name.startswith(self._collection_prefix):
+                continue
+            col_name = col_name[len(self._collection_prefix):]
             for nt in NODE_TYPES:
                 suffix = f"_{nt}"
                 if col_name.endswith(suffix):
@@ -117,7 +121,7 @@ class ChromaStorage:
     def graph_exists(self, graph_id: str) -> bool:
         """Check if a graph exists."""
         try:
-            self._client.get_collection(_collection_name(graph_id, "semantic"))
+            self._client.get_collection(self._collection_name(graph_id, "semantic"))
             return True
         except Exception:
             return False
@@ -127,7 +131,7 @@ class ChromaStorage:
         stats = {}
         for node_type in NODE_TYPES:
             col = self._client.get_collection(
-                _collection_name(graph_id, node_type),
+                self._collection_name(graph_id, node_type),
                 embedding_function=self._embedding_fn,
             )
             stats[node_type] = col.count()
@@ -139,7 +143,7 @@ class ChromaStorage:
 
     def _col(self, graph_id: str, node_type: str):
         return self._client.get_collection(
-            _collection_name(graph_id, node_type),
+            self._collection_name(graph_id, node_type),
             embedding_function=self._embedding_fn,
         )
 
@@ -775,7 +779,7 @@ class ChromaStorage:
 
     def _recall_col(self, graph_id: str):
         return self._client.get_or_create_collection(
-            name=f"{graph_id}_recall_audit",
+            name=self._collection_name(graph_id, "recall_audit"),
             metadata={"hnsw:space": "cosine"},
             embedding_function=self._embedding_fn,
         )
