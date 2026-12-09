@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Union
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -16,7 +16,7 @@ from plugmem.api.schemas import (
     RetrieveRequest,
     RetrieveResponse,
 )
-from plugmem.clients.acu import ACUInferenceError, acu_request_worker
+from plugmem.clients.acu import ACUInferenceError, acu_request_worker, current_acu_request
 from plugmem.clients.llm import with_phase
 from plugmem.graph_manager import GraphManager
 
@@ -150,7 +150,7 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
             procedural_relevant=proc_rel,
             subgoal_relevant=sub_rel,
             semantic_relevant4episodic=ep_rel,
-            auto_plan=True,
+            auto_plan=current_acu_request.get() is None,
         )
 
     messages = result.get("rendered_prompt", [])

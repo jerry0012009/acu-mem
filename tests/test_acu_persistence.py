@@ -30,7 +30,7 @@ import { PlugMemClient, resolveConfig } from './plugmem-coding-core/dist/index.j
 const { baseUrl, callers, facts, question, stage } = JSON.parse(readFileSync(0, 'utf8'));
 const client = new PlugMemClient(resolveConfig({ baseUrl }));
 const graphId = 'package-manager';
-const query = { observation: question, mode: 'semantic_memory' };
+const query = { observation: question };
 for (const [name, caller] of Object.entries(callers)) {
   const operation = (number) => ({ ...caller, operationId: `00000000-0000-4000-8000-${String(number).padStart(12, '0')}` });
   const memory = { mode: 'structured', semantic: [{ semantic_memory: facts[name], tags: ['package-manager'] }] };
@@ -42,8 +42,9 @@ for (const [name, caller] of Object.entries(callers)) {
   } else {
     await client.insertMemories(graphId, memory, operation(1));
     const { variables } = await client.retrieve(graphId, query, operation(2));
-    const { reasoning } = await client.reason(graphId, query, operation(3));
-    await client.reason(graphId, query, operation(3));
+    const reasonQuery = { ...query, mode: 'semantic_memory' };
+    const { reasoning } = await client.reason(graphId, reasonQuery, operation(3));
+    await client.reason(graphId, reasonQuery, operation(3));
     console.log(JSON.stringify({ name, memory: variables.semantic_memory.trim(), reasoning }));
   }
 }
@@ -208,8 +209,8 @@ def test_acu_persistent_chroma_recall_after_restart(tmp_path):
         assert result["memory"] == f"Fact 0 (Sem Node 0): {FACTS[name]}"
         assert result["reasoning"] == FACTS[name]
         assert write_calls[name, "embedding"] > 0
-        assert read_calls[name, "embedding"] == 6
-        assert read_calls[name, "plan"] == 2
+        assert read_calls[name, "embedding"] == 5
+        assert read_calls[name, "plan"] == 1
         assert read_calls[name, "reason"] == 1
         summary = {kind: read_calls[name, kind] for kind in ("embedding", "plan", "reason")}
         print(f"{name} recovered {result['memory']} (relay calls {summary})")

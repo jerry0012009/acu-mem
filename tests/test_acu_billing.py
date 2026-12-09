@@ -267,3 +267,39 @@ def test_concurrent_replay_reuses_receipt_and_never_dispatches(acu_app, relay, m
     assert lookups == calls * 2
     ledger_bytes = (tmp_path / "ledger.sqlite3").read_bytes()
     assert all(secret.encode() not in ledger_bytes for secret in (*CALLER_TOKENS.values(), SERVICE_KEY, *TENANT_KEYS.values()))
+
+
+@pytest.mark.parametrize("payload", [{}, {"choices": [{"message": {"content": None}}]},
+                                     {"choices": [{"message": {"content": " \n"}}]}])
+def test_unusable_chat_result_keeps_confirmed_receipt(acu_app, monkeypatch, payload):
+    calls = []
+    caller = headers("one")
+
+    def post(session, url, *, headers, **kwargs):
+        calls.append(headers["Idempotency-Key"])
+        upstream = requests.Response()
+        upstream.status_code = 200
+        upstream._content = json_module.dumps(payload).encode()
+        return upstream
+
+    def receipt(session, url, *, headers, **kwargs):
+        assert url.endswith("/model-calls/" + calls[0])
+        assert headers["Authorization"] == caller["Authorization"]
+        upstream = requests.Response()
+        upstream.status_code = 200
+        upstream._content = b'{"state":"completed","request_id":"acu-mem-fixture"}'
+        return upstream
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(requests.Session, "get", receipt)
+    with TestClient(acu_app) as client:
+        response = client.post("/api/v1/extract", headers=caller, json=EXTRACT)
+        assert response.status_code == 502
+        assert response.json()["receipt"]["state"] == "completed"
+        assert response.json()["receipt"]["result_available"] is False
+        status_url = f"/api/v1/acu/operations/{caller['Idempotency-Key']}/steps/1"
+        assert client.get(status_url, headers=caller).json() == response.json()["receipt"]
+        replay = client.post("/api/v1/extract", headers=caller, json=EXTRACT)
+        assert replay.status_code == 409
+        assert replay.json()["step_count"] == 1
+    assert len(calls) == 1

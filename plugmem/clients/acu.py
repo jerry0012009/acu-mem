@@ -157,7 +157,7 @@ class ACULLMClient(LLMClient):
     def complete(self, messages, temperature=0, top_p=1.0, max_tokens=4096) -> str:
         def decode(result: dict) -> str:
             content = result["choices"][0]["message"]["content"]
-            if not isinstance(content, str):
+            if not isinstance(content, str) or not content.strip():
                 raise ValueError("Invalid ACU chat response")
             return content.strip()
 

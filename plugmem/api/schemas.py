@@ -133,9 +133,9 @@ class RetrieveRequest(BaseModel):
     mode: Optional[str] = Field(
         None,
         description=(
-            'Optional override. Omit/null (default) and PlugMem selects the '
-            'memory type. Set explicitly only to force "semantic_memory", '
-            '"episodic_memory", or "procedural_memory".'
+            'Optional override. ACU retrieval defaults to "semantic_memory" '
+            'without a planner. In legacy mode PlugMem selects the memory type. '
+            'Set explicitly to "semantic_memory", "episodic_memory", or "procedural_memory".'
         ),
     )
     min_confidence: Optional[float] = Field(
