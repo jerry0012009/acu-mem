@@ -131,6 +131,7 @@ def _parse_value_funcs(body: Union[RetrieveRequest, ReasonRequest]):
 @acu_request_worker
 def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     graph = _get_graph(graph_id)
+    use_planner = current_acu_request.get() is None
 
     tag_rel, sem_rel, proc_rel, sub_rel, ep_rel = _parse_value_funcs(body)
 
@@ -150,7 +151,8 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
             procedural_relevant=proc_rel,
             subgoal_relevant=sub_rel,
             semantic_relevant4episodic=ep_rel,
-            auto_plan=current_acu_request.get() is None,
+            auto_plan=use_planner,
+            include_procedural=not use_planner and body.mode is None,
         )
 
     messages = result.get("rendered_prompt", [])

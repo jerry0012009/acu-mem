@@ -33,7 +33,8 @@ const graphId = 'package-manager';
 const query = { observation: question };
 for (const [name, caller] of Object.entries(callers)) {
   const operation = (number) => ({ ...caller, operationId: `00000000-0000-4000-8000-${String(number).padStart(12, '0')}` });
-  const memory = { mode: 'structured', semantic: [{ semantic_memory: facts[name], tags: ['package-manager'] }] };
+  const memory = { mode: 'structured', semantic: [{ semantic_memory: facts[name], tags: ['package-manager'] }],
+    procedural: [{ subgoal: question, procedural_memory: `Check the repository lockfile. ${facts[name]}` }] };
   if (stage === 'write') {
     const { graphs } = await client.listGraphs(caller);
     if (graphs.length !== 0) throw new Error('Expected an empty tenant before insertion');
@@ -45,7 +46,7 @@ for (const [name, caller] of Object.entries(callers)) {
     const reasonQuery = { ...query, mode: 'semantic_memory' };
     const { reasoning } = await client.reason(graphId, reasonQuery, operation(3));
     await client.reason(graphId, reasonQuery, operation(3));
-    console.log(JSON.stringify({ name, memory: variables.semantic_memory.trim(), reasoning }));
+    console.log(JSON.stringify({ name, memory: variables.semantic_memory.trim(), procedural: variables.procedural_memory.trim(), reasoning }));
   }
 }
 """
@@ -207,9 +208,10 @@ def test_acu_persistent_chroma_recall_after_restart(tmp_path):
     for result in results:
         name = result["name"]
         assert result["memory"] == f"Fact 0 (Sem Node 0): {FACTS[name]}"
+        assert result["procedural"] == f"Experience 0 (Proc Node 0): Check the repository lockfile. {FACTS[name]}"
         assert result["reasoning"] == FACTS[name]
         assert write_calls[name, "embedding"] > 0
-        assert read_calls[name, "embedding"] == 5
+        assert read_calls[name, "embedding"] == 7
         assert read_calls[name, "plan"] == 1
         assert read_calls[name, "reason"] == 1
         summary = {kind: read_calls[name, kind] for kind in ("embedding", "plan", "reason")}

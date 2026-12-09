@@ -1126,6 +1126,7 @@ class MemoryGraph:
         procedural_relevant: Optional[ValueBase] = None,
         subgoal_relevant: Optional[ValueBase] = None,
         semantic_relevant4episodic: Optional[ValueBase] = None,
+        include_procedural: bool = False,
     ) -> Dict[str, Any]:
         """Run the retrieval pipeline with full instrumentation.
 
@@ -1192,7 +1193,7 @@ class MemoryGraph:
                 source_in=source_in,
                 _trace=sem_trace,
             )
-        if mode in ("procedural_memory", "episodic_memory"):
+        if mode in ("procedural_memory", "episodic_memory") or (include_procedural and self.procedural_nodes):
             procedural_nodes = self.retrieve_procedural_nodes(
                 subgoal=next_subgoal,
                 value_func_subgoal=subgoal_relevant if subgoal_relevant is not None else self.subgoal_relevant,
@@ -1222,7 +1223,7 @@ class MemoryGraph:
                     f"Fact {i} (Sem Node {n.semantic_id}): {n.get_semantic_memory()}\n"
                     for i, n in enumerate(semantic_nodes)
                 )
-        elif mode == "procedural_memory":
+        if mode == "procedural_memory" or include_procedural:
             if not procedural_nodes:
                 procedural_memory_str = "No relevant experiences"
             else:
