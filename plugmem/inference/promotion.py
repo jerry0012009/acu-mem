@@ -109,6 +109,9 @@ def _format_candidates(candidates: List[Dict[str, str]]) -> str:
 def _parse_json_array(raw: str) -> Optional[List[Any]]:
     # Strip code fences if the model wrapped output in ```json ... ```
     stripped = raw.strip()
+    escaped = re.fullmatch(r"<escape>\s*(.*?)\s*</escape>", stripped, re.DOTALL)
+    if escaped:
+        stripped = escaped.group(1).strip()
     if stripped.startswith("```"):
         stripped = re.sub(r"^```(?:json)?\s*", "", stripped)
         stripped = re.sub(r"\s*```\s*$", "", stripped)

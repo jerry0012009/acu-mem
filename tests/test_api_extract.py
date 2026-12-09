@@ -180,3 +180,15 @@ def test_extractor_filters_partial_procedural():
     ]))
     out = promo.extract_coding_memories(canned, [{"kind": "failure_delta", "window": "."}])
     assert out == []
+
+
+def test_extractor_parses_router_escaped_json_array():
+    expected = [{
+        "type": "semantic",
+        "semantic_memory": "Always use the selected project convention.",
+        "tags": ["project-convention"],
+        "source": "correction",
+        "confidence": 0.99,
+    }]
+    canned = CannedLLM("<escape>" + json.dumps(expected) + "</escape>")
+    assert promo.extract_coding_memories(canned, [{"kind": "correction", "window": "."}]) == expected
