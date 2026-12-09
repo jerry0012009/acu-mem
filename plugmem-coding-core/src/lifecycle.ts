@@ -207,7 +207,11 @@ function toEvidence(event: LifecycleEvent, redact: (text: string) => string): Ev
 }
 
 function renderEvidence(ordered: Evidence[], max: number): string {
-  const lines = ordered.map(({ role, text }) => `${role}: ${JSON.stringify(text)}`);
+  const lines = ordered.flatMap(({ role, text }, index) => {
+    const next = ordered[index + 1];
+    if (role === "assistant" && next?.role === "delivery" && next.text === text) return [];
+    return [`${role}: ${JSON.stringify(text)}`];
+  });
   const all = lines.join("\n");
   if (all.length <= max) return all;
   const budget = Math.floor((max - 40) / 3);

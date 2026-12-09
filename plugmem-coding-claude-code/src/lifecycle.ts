@@ -135,8 +135,19 @@ export async function handleNativeHook(harness: NativeHarness, input: NativeInpu
   } else if (hook === "Stop" && input.last_assistant_message) {
     event = { type: "assistant", id: `${nativeTurn}:${identity(input.last_assistant_message)}`, taskId, text: input.last_assistant_message };
   } else if (input.tool_use_id && input.tool_name) {
-    event = { type: "tool", id: identity(input.tool_use_id), taskId, name: input.tool_name, input: input.tool_input,
-      output: input.tool_response ?? input.tool_result ?? input.error,
+    let toolInput = input.tool_input;
+    let toolOutput = input.tool_response ?? input.tool_result ?? input.error;
+    if (harness === "claude-code" && input.tool_name === "Bash" && hook === "PostToolUse") {
+      if (toolInput && typeof toolInput === "object" && "command" in toolInput && typeof toolInput.command === "string") {
+        toolInput = toolInput.command;
+      }
+      if (toolOutput && typeof toolOutput === "object" && "stdout" in toolOutput && typeof toolOutput.stdout === "string"
+        && "stderr" in toolOutput && typeof toolOutput.stderr === "string") {
+        toolOutput = [toolOutput.stdout, toolOutput.stderr].filter(Boolean).join("\n");
+      }
+    }
+    event = { type: "tool", id: identity(input.tool_use_id), taskId, name: input.tool_name, input: toolInput,
+      output: toolOutput,
       outcome: hook === "PostToolUseFailure" ? "failure" : harness === "claude-code" ? "success" : undefined };
   }
   if (event) await context.lifecycle.handle(session, event);

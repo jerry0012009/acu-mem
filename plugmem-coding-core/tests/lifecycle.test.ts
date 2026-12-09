@@ -88,6 +88,7 @@ describe("managed root task lifecycle with caller credentials", () => {
     await handle({ type: "postCompact", id: "compact" });
     await handle({ type: "preCompact", id: "no-new-evidence" });
     await handle({ type: "tool", id: "second-try", name: "Write", input: { color: "blue", padding: caller.acuToken }, output: "configured blue", outcome: "success" });
+    await handle({ type: "assistant", id: "final-text", text: "Verified blue with the test suite." });
     await handle({ type: "delivery", id: "delivered", text: "Verified blue with the test suite." });
     await handle({ type: "delivery", id: "delivered", text: "Repeated boundary" });
     await handle({ type: "delivery", id: "different-delivery-id", text: "Repeated boundary" });
@@ -102,7 +103,7 @@ describe("managed root task lifecycle with caller credentials", () => {
     expect(prior).toContain("configured red");
     expect(delta).not.toContain(correction);
     expect(delta).toContain("configured blue");
-    expect(delta).toContain("Verified blue with the test suite.");
+    expect(delta.match(/Verified blue with the test suite\./g)).toHaveLength(1);
     const [scope] = await readdir(join(root, "state"));
     const stored = await readFile(join(root, "state", scope, "lifecycle-v1.json"), "utf8");
     for (const secret of [caller.acuToken, caller.acuToken.slice(3), caller.tenantKey]) {
