@@ -17,8 +17,25 @@ from tests.test_acu_persistence import ROOT, run_plugmem, run_relay
 acceptance = runpy.run_path(str(ROOT / "scripts/acu-ab-acceptance.py"))
 
 
-@pytest.mark.parametrize("ambiguous", [False, True])
-def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous):
+@pytest.mark.parametrize("pending", [False, True])
+def test_token_drain_requires_all_zero_counts(tmp_path, pending):
+    caller = acceptance["Caller"]("A", "test-dashboard", "test-key", "alice", token_id=21, user_id=11)
+    counts = dict.fromkeys(("missing_requests", "missing_learning", "learning", "background_window",
+                            "requests", "outbox", "private_learning", "private_outbox", "model_settlement"), 0)
+    counts["private_learning"] = int(pending)
+    gate = tmp_path / "gate.py"
+    gate.write_text("import sys\n"
+                    "assert sys.argv[1:] == ['--user-id', '11', '--token-id', '21']\n"
+                    f"print({json.dumps(json.dumps(counts))})\n")
+    if pending:
+        with pytest.raises(acceptance["AcceptanceError"], match="Token drain"):
+            acceptance["require_token_drain"](gate, caller)
+    else:
+        assert acceptance["require_token_drain"](gate, caller) == counts
+
+
+@pytest.mark.parametrize("ambiguous,blocked", [(False, False), (True, False), (False, True)])
+def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous, blocked):
     callers = [acceptance["Caller"](alias, secrets.token_urlsafe(32), secrets.token_urlsafe(32), f"caller-{index}")
                for index, alias in enumerate(acceptance["FACTS"], start=1)]
     credentials = {caller.alias: {"tenantKey": caller.tenant_key, "acuToken": "sk-" + secrets.token_hex(24)}
@@ -39,6 +56,16 @@ def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous):
              for number, caller in enumerate(callers, start=1)}
     real_http = acceptance["run"].__globals__["http"]
     console = "https://console.fixture.invalid"
+    gate_reads = []
+
+    def gate(gate, caller):
+        assert gate == tmp_path / "router-drain.py"
+        assert tokens[caller.token_id]["user_id"] == caller.user_id
+        assert not deleted
+        gate_reads.append(caller.alias)
+        if blocked and caller.alias == "B":
+            raise acceptance["AcceptanceError"]("Token drain unverified")
+        return {"learning": 0}
 
     def envelope(data):
         return 200, {"success": True, "data": data}
@@ -125,6 +152,7 @@ def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous):
 
     with pytest.MonkeyPatch.context() as patch, ExitStack() as stack:
         patch.setitem(acceptance["run"].__globals__, "http", fixture_http)
+        patch.setitem(acceptance["run"].__globals__, "require_token_drain", gate)
         relay_url = stack.enter_context(run_relay(credentials, calls, service_key,
                                      facts=acceptance["FACTS"], chat_model=acceptance["CHAT"],
                                      embedding_model=acceptance["EMBEDDING"], on_receipt=on_receipt))
@@ -147,11 +175,13 @@ def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous):
             processes.append(service.enter_context(run_plugmem(listener, plugmem, environment, tmp_path)))
 
         with (tmp_path / "audit.jsonl").open("w+") as audit:
-            if ambiguous:
-                with pytest.raises(acceptance["AcceptanceError"], match="ambiguous"):
-                    acceptance["run"](console, plugmem, callers, restart, audit, "fixture", Decimal(7), prior, Decimal("2.50"))
+            args = (console, plugmem, callers, restart, audit, "fixture", Decimal(7), prior, Decimal("2.50"),
+                    tmp_path / "router-drain.py")
+            if ambiguous or blocked:
+                with pytest.raises(acceptance["AcceptanceError"], match="ambiguous" if ambiguous else "Token drain"):
+                    acceptance["run"](*args)
             else:
-                acceptance["run"](console, plugmem, callers, restart, audit, "fixture", Decimal(7), prior, Decimal("2.50"))
+                acceptance["run"](*args)
             audit.seek(0)
             raw = audit.read()
     assert all(caller.tenant_key not in raw and caller.dashboard not in raw and caller.bearer not in raw for caller in callers)
@@ -159,10 +189,13 @@ def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous):
     assert {event["cap_cny"] for event in events if event["stage"] == "token_reserved"} == {"2.39", "2.38"}
     assert len(tokens) == 2 and {token["user_id"] for token in tokens.values()} == set(user_ids.values())
     assert all(token["expired_time"] > time.time() + 3_500 for token in tokens.values())
+    assert gate_reads == ([] if ambiguous else ["A", "B"])
     if ambiguous:
         assert [event.get("state") for event in events if event["stage"] == "receipt"] == ["unknown"]
         assert {owner for owner, _ in calls} == {"A"}
         assert len(processes) == 1 and not deleted
+    elif blocked:
+        assert not deleted
     else:
         assert len(set(processes)) == 2 and deleted == {"A", "B"}
         assert len(calls) == len(consumed)
