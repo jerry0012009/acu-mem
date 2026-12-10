@@ -112,6 +112,16 @@ describe("managed root task lifecycle with caller credentials", () => {
     }
   });
 
+  it("does not rebill or reinsert a compacted answer repeated at delivery", async () => {
+    const lifecycle = client();
+    const text = "Verified blue with the test suite.";
+    await lifecycle.handle(session, prompt("feedback", "human", correction));
+    await lifecycle.handle(session, { type: "assistant", taskId: "task", id: "answer", text });
+    await lifecycle.handle(session, { type: "preCompact", taskId: "task", id: "compact" });
+    await lifecycle.handle(session, { type: "delivery", taskId: "task", id: "delivered", text });
+    expect(calls.map(({ endpoint }) => endpoint)).toEqual(["extract", "memories"]);
+  });
+
   it("retries an interrupted operation byte-for-byte with a fresh client, without rerunning completed extraction", async () => {
     fail.add("retrieve");
     const user = prompt("request", "human");

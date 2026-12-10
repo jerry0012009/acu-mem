@@ -143,9 +143,12 @@ export function createLifecycle(options: LifecycleOptions) {
             };
           }
           if (boundary) {
-            const delta = task.history.slice(task.consumed);
+            const prior = task.history.slice(0, task.consumed);
+            const delta = task.history.slice(task.consumed).filter((item) =>
+              journal.pending.length > 0 || item.role !== "delivery" ||
+              !prior.some((previous) => previous.role === "assistant" && previous.text === item.text)
+            );
             if (task.history.some((item) => item.role === "user") && delta.some((item) => item.role !== "user")) {
-              const prior = task.history.slice(0, task.consumed);
               const window = [
                 `Boundary: ${event.type === "delivery" ? "root delivery" : "checkpoint before compaction (task may be unfinished)"}`,
                 "Prior context only; do not promote it again:",
