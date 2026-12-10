@@ -16,4 +16,6 @@ The [HTTPS ingress rollout](../deploy/router-operation-receipt.md) is separate f
 
 Internal chat runs with the user's eligible Profiles and disables routing Judge, Private Observer, Advisor injection, and Learning. Ordinary requests continue to follow each user's existing ACU policies. Server-side inference is authorized only during a live request. A later client hook can submit a fresh, awaited operation with the caller credential. The service stores no raw ACU Token for background inference.
 
+PlugMem's private chat relay waits up to 120 seconds for response bytes, leaving time for the shared Router to change Profiles after a first-output timeout. Keep the private proxy read timeout higher (130 seconds on the ACU host). This is a per-model-call read timeout, not a whole-operation deadline or a guarantee of the full Router recovery budget. Embedding and receipt timeouts stay unchanged. A relay timeout only triggers a read of the original step receipt, never another POST.
+
 For local tests, install the Python `dev` extra, build the TypeScript core, and run `python -m pytest -q tests/test_acu_billing.py tests/test_acu_persistence.py tests/test_acu_ab_acceptance.py`. The persistence test uses Chroma and a loopback model fixture. Production acceptance needs model, quota, and price evidence from New API.
