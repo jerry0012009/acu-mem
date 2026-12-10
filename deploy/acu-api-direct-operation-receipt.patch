@@ -1,0 +1,27 @@
+--- acu-api-direct.conf
++++ acu-api-direct.conf
+@@ -59,3 +59,24 @@
++    location ~ "^/api/v1/internal/router/users/[1-9][0-9]{0,17}/operations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" {
++        add_header Cache-Control no-store always;
++        if ($request_uri != $uri) { return 404; }
++        if ($request_method != GET) { return 405; }
++        proxy_pass http://127.0.0.1:18762;
++        proxy_http_version 1.1;
++        proxy_set_header Host $host;
++        proxy_set_header Connection "";
++        proxy_set_header Content-Length "";
++        proxy_set_header Transfer-Encoding "";
++        proxy_pass_request_headers on;
++        proxy_pass_request_body off;
++        proxy_connect_timeout 3s;
++        proxy_read_timeout 5s;
++        proxy_send_timeout 5s;
++        proxy_next_upstream off;
++        proxy_cache off;
++        proxy_hide_header Cache-Control;
++        client_max_body_size 1k;
++    }
++
+     location ~ ^/api/v1/internal/router/ {
+         return 404;
+     }

@@ -12,6 +12,8 @@ Each inference step has a durable call claim. A repeated operation returns its s
 
 The private Router lifecycle can read `GET /api/v1/internal/router/users/{userId}/operations/{operationId}` with its Router key and the original caller Token. The endpoint reports `reserved` or `completed` from the existing operation checkpoint. It returns only the checkpoint state and performs no model call. A completed operation confirms persistence of the result. Model settlement is tracked separately by the step receipts and usage outbox.
 
+The [HTTPS ingress rollout](../deploy/router-operation-receipt.md) is separate from application releases. The capped A/B client requires `--token-drain` pointing to the reviewed Router `scripts/acu-mem-acceptance-drain.py` on the host of the selected stack. It waits for both dedicated Tokens to clear the read-only gate before deleting either. Keep those Tokens exclusive to the run; stop on ambiguous evidence, retain the audit and reconcile without replaying any model request.
+
 Internal chat runs with the user's eligible Profiles and disables routing Judge, Private Observer, Advisor injection, and Learning. Ordinary requests continue to follow each user's existing ACU policies. Server-side inference is authorized only during a live request. A later client hook can submit a fresh, awaited operation with the caller credential. The service stores no raw ACU Token for background inference.
 
 For local tests, install the Python `dev` extra, build the TypeScript core, and run `python -m pytest -q tests/test_acu_billing.py tests/test_acu_persistence.py tests/test_acu_ab_acceptance.py`. The persistence test uses Chroma and a loopback model fixture. Production acceptance needs model, quota, and price evidence from New API.

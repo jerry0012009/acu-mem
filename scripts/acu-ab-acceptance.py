@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -216,7 +217,22 @@ def consume(console, caller, request_id, quota_unit, fx, retail_book, retail_fx)
                                "cny": str(amount_cny), "source": "acu-mem", "billing_source": "wallet"}
 
 
-def run(console, plugmem, callers, restart, audit, retail_book, retail_fx, prior, caller_cap,
+def require_token_drain(gate, caller):
+    try:
+        result = subprocess.run([sys.executable, str(gate), "--user-id", str(caller.user_id),
+                                 "--token-id", str(caller.token_id)], check=True, text=True,
+                                capture_output=True, timeout=450)
+        counts = json.loads(result.stdout)
+        check(set(counts) == {"missing_requests", "missing_learning", "learning", "background_window",
+                             "requests", "outbox", "private_outbox", "model_settlement"}
+              and all(type(count) is int and count == 0 for count in counts.values()),
+              "Token drain unverified; retain both dedicated Tokens and reconcile")
+    except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+        raise AcceptanceError("Token drain unverified; retain both dedicated Tokens and reconcile") from None
+    return counts
+
+
+def run(console, plugmem, callers, restart, audit, retail_book, retail_fx, prior, caller_cap, token_drain,
         allow_ips="", receipt_timeout=45):
     def evidence(**event):
         audit.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -314,6 +330,8 @@ def run(console, plugmem, callers, restart, audit, retail_book, retail_fx, prior
         check(envelope(http(console, "GET", path, other.dashboard_headers))["total"] == 0,
               "other caller could read a consumption record")
     for caller in callers:
+        evidence(caller=caller.alias, stage="token_drained", counts=require_token_drain(token_drain, caller))
+    for caller in callers:
         envelope(http(console, "DELETE", f"/api/token/{caller.token_id}", caller.dashboard_headers))
         key, step, _ = last_receipts[caller.alias]
         deadline = time.monotonic() + 10
@@ -337,8 +355,12 @@ def main():
     parser.add_argument("--reviewed-prior-charges", type=Path, required=True)
     parser.add_argument("--caller-cap-cny", type=Decimal, required=True)
     parser.add_argument("--allow-ips", default="", help="Reviewed Token IP restrictions for both verification and relay")
+    parser.add_argument("--token-drain", required=True, type=Path,
+                        help="Reviewed Router scripts/acu-mem-acceptance-drain.py for the selected stack")
     parser.add_argument("--authorized-capped-run", action="store_true", required=True)
     args = parser.parse_args()
+    token_drain = args.token_drain.resolve(strict=True)
+    check(token_drain.is_file(), "a reviewed host-local Token drain gate is required")
     check(sys.stdin.isatty(), "run with a private interactive terminal")
     callers = [Caller(alias, getpass(f"{alias} dashboard session or PAT: ").strip(),
                       getpass(f"{alias} PlugMem tenant key: ").strip(), getpass(f"{alias} approved username: ").strip())
@@ -352,7 +374,7 @@ def main():
     with os.fdopen(descriptor, "w") as audit:
         prior = json.loads(args.reviewed_prior_charges.read_text(), parse_float=Decimal)
         run(safe_origin(args.console), safe_origin(args.plugmem), callers, restart, audit,
-            args.retail_book, args.retail_fx, prior, args.caller_cap_cny, args.allow_ips)
+            args.retail_book, args.retail_fx, prior, args.caller_cap_cny, token_drain, args.allow_ips)
     print("A/B completed. Retain the private reconciliation artifact.")
 
 
