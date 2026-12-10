@@ -868,9 +868,13 @@ class MemoryGraph:
         value_func: Optional[ValueBase] = None,
         min_confidence: Optional[float] = None,
         source_in: Optional[List[str]] = None,
+        observation_embedding: Optional[List[float]] = None,
     ) -> str:
         semantic_nodes = self.retrieve_semantic_nodes_wo_tag(
             semantic_memory={"semantic_memory": observation},
+            semantic_memory_embedding=(
+                {"semantic_memory": observation_embedding} if observation_embedding is not None else None
+            ),
             value_func=value_func if value_func is not None else self.semantic_relevant4episodic,
             min_confidence=min_confidence,
             source_in=source_in,
@@ -936,10 +940,12 @@ class MemoryGraph:
         min_confidence: Optional[float] = None,
         source_in: Optional[List[str]] = None,
         _trace: Optional[Dict[str, Any]] = None,
+        subgoal_embedding: Optional[List[float]] = None,
     ) -> List[ProceduralNode]:
-        embedding = self.embedder.embed(subgoal)
+        if subgoal_embedding is None:
+            subgoal_embedding = self.embedder.embed(subgoal)
         subgoal_node = self.retrieve_subgoal_nodes(
-            subgoal=subgoal, value_func=value_func_subgoal,
+            subgoal=subgoal, subgoal_embedding=subgoal_embedding, value_func=value_func_subgoal,
         )
         if _trace is not None:
             _trace["subgoal_query"] = subgoal
@@ -957,7 +963,7 @@ class MemoryGraph:
         for proc_node in subgoal_node.procedural_nodes:
             if not _passes_metadata_filter(proc_node, min_confidence, source_in):
                 continue
-            relevance = get_similarity(embedding, proc_node.embedding)
+            relevance = get_similarity(subgoal_embedding, proc_node.embedding)
             recency = self.procedural_time - proc_node.time
             value = value_func.evaluate(
                 Relevance=relevance,
@@ -1205,18 +1211,37 @@ class MemoryGraph:
         semantic_nodes: List[SemanticNode] = []
         procedural_nodes: List[ProceduralNode] = []
 
-        if mode in ("semantic_memory", "episodic_memory"):
+        use_semantic = mode in ("semantic_memory", "episodic_memory")
+        use_procedural = mode in ("procedural_memory", "episodic_memory") or (
+            include_procedural and bool(self.procedural_nodes)
+        )
+        query_texts = list(dict.fromkeys([
+            *([observation, *query_tags] if use_semantic else []),
+            *([next_subgoal] if use_procedural else []),
+        ]))
+        if len(query_texts) == 1:
+            vectors = [self.embedder.embed(query_texts[0])]
+        else:
+            vectors = self.embedder.embed_batch(query_texts)
+        query_embeddings = dict(zip(query_texts, vectors, strict=True))
+
+        if use_semantic:
             semantic_nodes = self.retrieve_semantic_nodes(
                 semantic_memory={"semantic_memory": observation, "tags": query_tags},
+                semantic_memory_embedding={
+                    "semantic_memory": query_embeddings[observation],
+                    "tags": [query_embeddings[tag] for tag in query_tags],
+                },
                 value_func_tag=tag_relevant if tag_relevant is not None else self.tag_relevant,
                 value_func=semantic_relevant if semantic_relevant is not None else self.semantic_relevant,
                 min_confidence=min_confidence,
                 source_in=source_in,
                 _trace=sem_trace,
             )
-        if mode in ("procedural_memory", "episodic_memory") or (include_procedural and self.procedural_nodes):
+        if use_procedural:
             procedural_nodes = self.retrieve_procedural_nodes(
                 subgoal=next_subgoal,
+                subgoal_embedding=query_embeddings[next_subgoal],
                 value_func_subgoal=subgoal_relevant if subgoal_relevant is not None else self.subgoal_relevant,
                 value_func=procedural_relevant if procedural_relevant is not None else self.procedural_relevant,
                 min_confidence=min_confidence,
@@ -1232,6 +1257,7 @@ class MemoryGraph:
         if mode == "episodic_memory":
             episodic_memory_str = self.retrieve_episodic_nodes(
                 observation=observation,
+                observation_embedding=query_embeddings[observation],
                 value_func=semantic_relevant4episodic,
                 min_confidence=min_confidence,
                 source_in=source_in,
@@ -1281,6 +1307,7 @@ class MemoryGraph:
 
         return {
             "mode": mode,
+            "observation_embedding": query_embeddings.get(observation),
             "plan": {
                 "next_subgoal": next_subgoal,
                 "query_tags": list(query_tags),
