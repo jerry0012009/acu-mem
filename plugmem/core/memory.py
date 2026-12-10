@@ -30,6 +30,7 @@ class Memory:
         embedder: EmbeddingClient,
         time: int = 0,
         session_id: Optional[str] = None,
+        existing_tags: frozenset[str] = frozenset(),
     ):
         self.time = time
         self.session_id = session_id
@@ -39,6 +40,7 @@ class Memory:
         else:
             self.llm = llm
         self.embedder = embedder
+        self.existing_tags = existing_tags
 
         self.memory: dict = {
             "goal": goal,
@@ -117,7 +119,10 @@ class Memory:
                 for semantic_memory in new_semantic:
                     self.memory_embedding["semantic"].append({
                         "semantic_memory": self.embedder.embed(semantic_memory["semantic_memory"]),
-                        "tags": [self.embedder.embed(tag) for tag in semantic_memory["tags"]],
+                        "tags": [
+                            None if tag in self.existing_tags else self.embedder.embed(tag)
+                            for tag in semantic_memory["tags"]
+                        ],
                     })
 
             procedural_memory, goal, _return = get_procedural(self.llm, trajectory=trajectory_str)

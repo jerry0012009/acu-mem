@@ -50,6 +50,14 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
     if not body.steps:
         raise HTTPException(status_code=422, detail="'steps' is required for trajectory mode")
 
+    request = current_acu_request.get()
+    router_learning = request is not None and request.router_lifecycle
+    existing_tags = frozenset()
+    if router_learning:
+        request.learning_embeddings = {}
+        with api_lock:
+            existing_tags = frozenset(graph.tag2node)
+
     llm = get_llm()
     embedder = get_embedder()
 
@@ -60,9 +68,8 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
         embedder=embedder,
         time=graph.semantic_time,
         session_id=body.session_id,
+        existing_tags=existing_tags,
     )
-    request = current_acu_request.get()
-    router_learning = request and request.router_lifecycle
     if router_learning and (
         len(body.steps) > SHORT_TRAJECTORY_LINKS
         or sum(len(step.action) + len(step.observation) for step in body.steps) > WINDOW_CHARS

@@ -19,6 +19,7 @@ from plugmem.config import ACUConfig
 
 
 ACU_CHAT_READ_TIMEOUT_SECONDS = 120
+_OPERATION_EMBEDDING_LIMIT = 256
 
 
 class ACUInferenceError(RuntimeError):
@@ -37,9 +38,15 @@ class ACURequest:
     ledger: ACULedger | None = None
     step: int = 0
     router_lifecycle: bool = False
+    learning_embeddings: dict[tuple[str, str, str], tuple[float, ...]] | None = field(
+        default=None, init=False, repr=False,
+    )
 
     def revoke(self) -> None:
         self.bearer = None
+        if self.learning_embeddings is not None:
+            self.learning_embeddings.clear()
+            self.learning_embeddings = None
 
 
 current_acu_request: ContextVar[ACURequest | None] = ContextVar("current_acu_request", default=None)
@@ -87,6 +94,10 @@ def acu_request_worker(handler: Callable[_Parameters, _Result]):
 class ACURelay:
     def __init__(self, config: ACUConfig):
         self._config = config
+
+    @property
+    def base_url(self) -> str:
+        return self._config.base_url
 
     def _headers(self, bearer: str) -> dict[str, str]:
         return {
@@ -178,12 +189,33 @@ class ACUEmbeddingClient(EmbeddingClient):
         self._max_text_len = max_text_len
 
     def embed(self, text: str) -> list[float]:
-        return self._embed(text[:self._max_text_len], count=1, timeout=60)[0]
+        return self._embed_inputs([text], batch=False)[0]
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        return self._embed([text[:self._max_text_len] for text in texts], count=len(texts), timeout=120)
+        return self._embed_inputs(texts, batch=True)
+
+    def _embed_inputs(self, texts: list[str], *, batch: bool) -> list[list[float]]:
+        request = require_acu_request(for_inference=True)
+        inputs = [text[:self._max_text_len] for text in texts]
+        timeout = 120 if batch else 60
+        memo = request.learning_embeddings
+        if memo is None:
+            return self._embed(inputs if batch else inputs[0], count=len(inputs), timeout=timeout)
+
+        keys = [(self._relay.base_url, self.model, text) for text in inputs]
+        vectors = {key: memo[key] for key in keys if key in memo}
+        missing = list(dict.fromkeys(key for key in keys if key not in vectors))
+        if missing:
+            pending = [key[2] for key in missing]
+            result = self._embed(pending if batch else pending[0], count=len(pending), timeout=timeout)
+            for key, embedding in zip(missing, result, strict=True):
+                vector = tuple(embedding)
+                vectors[key] = vector
+                if len(memo) < _OPERATION_EMBEDDING_LIMIT:
+                    memo[key] = vector
+        return [list(vectors[key]) for key in keys]
 
     def _embed(self, inputs: str | list[str], count: int, timeout: int) -> list[list[float]]:
         def decode(result: dict) -> list[list[float]]:
