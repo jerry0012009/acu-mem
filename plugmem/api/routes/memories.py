@@ -10,6 +10,7 @@ from plugmem.api.dependencies import api_lock, get_embedder, get_graph_manager, 
 from plugmem.api.schemas import MemoryInsertRequest, MemoryInsertResponse
 from plugmem.clients.acu import acu_request_worker, current_acu_request
 from plugmem.core.memory import Memory
+from plugmem.core.trajectory import SHORT_TRAJECTORY_LINKS, WINDOW_CHARS, structure_trajectory
 from plugmem.graph_manager import GraphManager
 
 logger = logging.getLogger(__name__)
@@ -60,18 +61,25 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
         time=graph.semantic_time,
         session_id=body.session_id,
     )
-    for step in body.steps:
-        mem.append(action_t0=step.action, observation_t1=step.observation)
     request = current_acu_request.get()
-    if request and request.router_lifecycle and body.steps[-1].observation:
-        # In PlugMem a step's observation follows its action. The terminal
-        # observation needs one last link to become an episodic observation.
-        mem.append(action_t0="", observation_t1="")
-    mem.close()
-    if request and request.router_lifecycle:
-        for kind in ("semantic", "procedural"):
-            for item in mem.memory[kind]:
-                item.setdefault("confidence", 0.6)
+    router_learning = request and request.router_lifecycle
+    if router_learning and (
+        len(body.steps) > SHORT_TRAJECTORY_LINKS
+        or sum(len(step.action) + len(step.observation) for step in body.steps) > WINDOW_CHARS
+    ):
+        structure_trajectory(mem, [(step.action, step.observation) for step in body.steps])
+    else:
+        for step in body.steps:
+            mem.append(action_t0=step.action, observation_t1=step.observation)
+        if router_learning and body.steps[-1].observation:
+            # In PlugMem a step's observation follows its action. The terminal
+            # observation needs one last link to become an episodic observation.
+            mem.append(action_t0="", observation_t1="")
+        mem.close()
+        if router_learning:
+            for kind in ("semantic", "procedural"):
+                for item in mem.memory[kind]:
+                    item.setdefault("confidence", 0.6)
     with api_lock:
         graph.insert(mem)
         stats = graph.storage.get_graph_stats(graph.graph_id)
