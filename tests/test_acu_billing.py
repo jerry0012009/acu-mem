@@ -340,9 +340,17 @@ def test_router_recall_shares_query_vectors_with_procedures_and_audit(
     inputs = []
 
     def provider(session, url, **kwargs):
+        response = original_post(session, url, **kwargs)
         if url.endswith("/embeddings"):
-            inputs.append(json_module.loads(kwargs["data"])["input"])
-        return original_post(session, url, **kwargs)
+            payload = json_module.loads(kwargs["data"])["input"]
+            inputs.append(payload)
+            texts = payload if isinstance(payload, list) else [payload]
+            body = response.json()
+            for text, row in zip(texts, body["data"], strict=True):
+                if text == "Use npm":
+                    row["embedding"] = [0.8, 0.6]
+            response._content = json_module.dumps(body).encode()
+        return response
 
     monkeypatch.setattr(requests.Session, "post", provider)
     observation = "Which tool installs dependencies?"
@@ -357,15 +365,21 @@ def test_router_recall_shares_query_vectors_with_procedures_and_audit(
         assert client.post("/api/v1/graphs", headers=headers("one"), json={"graph_id": "router"}).status_code == 201
         seeded = client.post("/api/v1/graphs/router/memories", headers=headers("one"), json={
             "mode": "structured",
-            "semantic": [{"semantic_memory": "Use yarn", "confidence": 0.9}],
+            "semantic": [
+                {"semantic_memory": "Use npm", "confidence": 0.9},
+                {"semantic_memory": "Use yarn", "confidence": 0.9},
+            ],
             "procedural": [{"subgoal": subgoal, "procedural_memory": "Check yarn.lock", "confidence": 0.9}],
         })
         assert seeded.status_code == 200, seeded.text
+        deps.reset_singletons()
         before = len(relay)
         inputs.clear()
         recalled = client.post(path, headers=caller, json=query)
         assert recalled.status_code == 200, recalled.text
-        assert "Use yarn" in recalled.json()["variables"]["semantic_memory"]
+        assert re.findall(r"Use (?:yarn|npm)", recalled.json()["variables"]["semantic_memory"]) == [
+            "Use yarn", "Use npm",
+        ]
         assert "Check yarn.lock" in recalled.json()["variables"]["procedural_memory"]
         assert inputs == [expected_input]
         assert len(relay) == before + 1
@@ -374,7 +388,7 @@ def test_router_recall_shares_query_vectors_with_procedures_and_audit(
         assert inputs == [expected_input]
         audit = client.get("/api/v1/graphs/router/recalls", headers=headers("one")).json()
         assert audit["count"] == 1
-        assert audit["recalls"][0]["selected_semantic_ids"] == [0]
+        assert audit["recalls"][0]["selected_semantic_ids"] == [1, 0]
         assert audit["recalls"][0]["selected_procedural_ids"] == [0]
         with closing(connect(tmp_path / "ledger.sqlite3")) as ledger:
             assert ledger.execute("SELECT endpoint FROM model_steps WHERE operation_id=?", (
