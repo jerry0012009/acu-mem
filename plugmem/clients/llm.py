@@ -98,9 +98,15 @@ class OpenAICompatibleLLMClient(LLMClient):
                     api_version=azure_api_version,
                 ) for url in urls
             ]
+            if len(self._clients) == 1:
+                self._client = self._clients[0]
         else:
             urls = [u.strip() for u in base_url.split(",") if u.strip()]
             self._clients = [OpenAI(base_url=url, api_key=api_key) for url in urls]
+            # Keep the historical single-client seam used by integrations and
+            # test doubles while retaining the endpoint pool for failover.
+            if len(self._clients) == 1:
+                self._client = self._clients[0]
             
         import itertools
         self._client_cycle = itertools.cycle(self._clients)
@@ -115,7 +121,12 @@ class OpenAICompatibleLLMClient(LLMClient):
         for attempt in range(1, self.max_retries + 1):
             try:
                 start_time = time.perf_counter()
-                client = next(self._client_cycle)
+                if hasattr(self, "_client") and len(getattr(self, "_clients", [])) == 1:
+                    client = self._client
+                elif hasattr(self, "_client_cycle"):
+                    client = next(self._client_cycle)
+                else:
+                    client = self._client
                 response = client.chat.completions.create(
                     model=self.model,
                     messages=messages,

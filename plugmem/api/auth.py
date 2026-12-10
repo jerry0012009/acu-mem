@@ -21,6 +21,8 @@ _bearer_header = re.compile(rb"Bearer ((?:sk-)?[A-Za-z0-9]{48})", re.IGNORECASE)
 _uuid4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _inference_path = re.compile(r"/api/v1/(?:extract|graphs/[^/]+/(?:memories|retrieve|reason|recall_trace|consolidate))")
 _receipt_path = re.compile(rf"/api/v1/acu/operations/({_uuid4})/steps/([1-9][0-9]{{0,8}})")
+_router_path = re.compile(r"/api/v1/internal/router/users/([1-9][0-9]{0,17})/(retrieve|memories)")
+_router_health = "/api/v1/internal/router/health"
 _max_operation_bytes = 16 * 1024 * 1024
 
 
@@ -43,6 +45,16 @@ class ACURequestMiddleware:
             await self.app(scope, receive, send)
             return
         config = get_config().acu
+        if scope["path"] == _router_health:
+            keys = [value for name, value in scope.get("headers", []) if name == b"x-api-key"]
+            if not config or not config.router_key or len(keys) != 1 or not compare_digest(keys[0], config.router_key.encode("ascii")):
+                await JSONResponse({"detail": "A Router API key is required"}, status_code=401)(scope, receive, send)
+                return
+            if scope["method"] != "GET":
+                await JSONResponse({"detail": "Method not allowed"}, status_code=405)(scope, receive, send)
+                return
+            await self.app({**scope, "path": "/api/v1/health", "raw_path": b"/api/v1/health"}, receive, send)
+            return
         if config is None or scope["path"] == "/api/v1/health":
             await self.app(scope, receive, send)
             return
@@ -54,7 +66,19 @@ class ACURequestMiddleware:
         keys = [value for name, value in headers if name == b"x-api-key"]
         authorization = [value for name, value in headers if name == b"authorization"]
         tenant = None
-        if len(keys) == 1:
+        router_path = _router_path.fullmatch(scope["path"])
+        if router_path:
+            if not config.router_key or len(keys) != 1 or not compare_digest(keys[0], config.router_key.encode("ascii")):
+                await JSONResponse({"detail": "A Router API key is required"}, status_code=401)(scope, receive, send)
+                return
+            if scope["method"] != "POST":
+                await JSONResponse({"detail": "Method not allowed"}, status_code=405)(scope, receive, send)
+                return
+            tenant = config.router_accounts.get(router_path[1])
+            if tenant is None:
+                await JSONResponse({"detail": "ACU Router graph unavailable"}, status_code=404)(scope, receive, send)
+                return
+        elif len(keys) == 1:
             for name, key in config.tenant_keys.items():
                 if compare_digest(keys[0], key.encode("ascii")):
                     tenant = name
@@ -69,7 +93,7 @@ class ACURequestMiddleware:
         if compare_digest(config.service_key.removeprefix("sk-"), caller[3:]):
             await JSONResponse({"detail": "A distinct caller ACU Token is required"}, status_code=401)(scope, receive, send)
             return
-        request = ACURequest(tenant=tenant, bearer=caller)
+        request = ACURequest(tenant=tenant, bearer=caller, router_lifecycle=router_path is not None)
         marker = current_acu_request.set(request)
         sanitized_scope = {**scope, "headers": [
             (name, value) for name, value in headers
@@ -85,6 +109,14 @@ class ACURequestMiddleware:
             await send(message)
 
         try:
+            if router_path and scope["method"] == "POST":
+                # Bind the ledger to the account-specific internal route before
+                # forwarding to the regular ACU graph handlers.
+                await self.run_operation(
+                    sanitized_scope, receive, send_without_credentials, config, request, headers,
+                    graph_path=f"/api/v1/graphs/router/{router_path[2]}",
+                )
+                return
             receipt = _receipt_path.fullmatch(scope["path"]) if scope["method"] == "GET" else None
             if receipt:
                 ledger = get_acu_ledger(config.state_path)
@@ -106,7 +138,7 @@ class ACURequestMiddleware:
             request.revoke()
             current_acu_request.reset(marker)
 
-    async def run_operation(self, scope, receive, send, config, request, headers):
+    async def run_operation(self, scope, receive, send, config, request, headers, graph_path=None):
         ids = [value.decode("ascii", errors="replace") for name, value in headers if name == b"idempotency-key"]
         if len(ids) != 1 or not re.fullmatch(_uuid4, ids[0]) or scope.get("query_string"):
             await JSONResponse({"detail": "Use one lowercase UUIDv4 Idempotency-Key and no query string"},
@@ -125,7 +157,9 @@ class ACURequestMiddleware:
                 break
         raw = bytes(body)
         bearer = request.bearer
-        if _json_contains_secret(raw, bearer, config.service_key):
+        if _json_contains_secret(raw, bearer, config.service_key) or (
+            graph_path and _json_contains_secret(raw, bearer, config.router_key)
+        ):
             await JSONResponse({"detail": "Credentials belong in authentication headers"}, status_code=400)(scope, receive, send)
             return
         ledger = get_acu_ledger(config.state_path)
@@ -173,6 +207,8 @@ class ACURequestMiddleware:
                 response_start = None
             await send(message)
 
+        if graph_path:
+            scope = {**scope, "path": graph_path, "raw_path": graph_path.encode("ascii")}
         await self.app(scope, receive_body, checkpoint_response)
 
 

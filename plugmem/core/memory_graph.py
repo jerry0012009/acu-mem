@@ -1138,6 +1138,9 @@ class MemoryGraph:
         sensible no-LLM fallbacks are used so the demo works without any
         LLM service configured.
         """
+        from time import perf_counter
+
+        start_time = perf_counter()
         # 1. Plan / mode resolution
         plan_source: Dict[str, str] = {}
         if mode is None:
@@ -1252,6 +1255,11 @@ class MemoryGraph:
         }
         rendered = prompt_template.build_messages(variables)
         rendered_prompt = [{"role": m.role, "content": m.content} for m in rendered]
+        from plugmem.api.logging_ctx import current_log_ctx
+        ctx = current_log_ctx.get()
+        if ctx is not None:
+            ctx.record_retrieval(mode=mode, latency_sec=perf_counter() - start_time,
+                                 retrieved_mem=variables.get(mode, ""))
 
         return {
             "mode": mode,

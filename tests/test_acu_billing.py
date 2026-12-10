@@ -125,6 +125,56 @@ def test_two_callers_use_their_own_bearers_and_graphs(acu_app, relay):
         assert usage["completions"]["total_tokens"] == 5
 
 
+def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay, monkeypatch, tmp_path):
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one","102":"two"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    deps.get_config.cache_clear()
+    original_post = requests.Session.post
+
+    def provider(session, url, **kwargs):
+        response = original_post(session, url, **kwargs)
+        if url.endswith("/chat/completions"):
+            user_context = json_module.loads(kwargs["data"])["messages"][-1]["content"]
+            if "请记住以后这个项目统一使用 pnpm" in user_context and "### Facts" in user_context:
+                response._content = json_module.dumps({"choices": [{"message": {
+                    "content": "### Facts\n**Statement:** 这个项目统一使用 pnpm\n**Tags:** package manager\n"
+                }}]}).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    base = "/api/v1/internal/router/users"
+    lesson = {"mode": "trajectory", "goal": "建立项目约定", "session_id": "fixture-session", "steps": [
+        {"observation": "请记住以后这个项目统一使用 pnpm", "action": ""},
+        {"observation": "测试已通过", "action": "已改用 pnpm"},
+    ]}
+    query = {"observation": "这个项目应该统一用哪个工具安装依赖？", "min_confidence": 0.6}
+
+    with TestClient(acu_app) as client:
+        assert client.get("/api/v1/internal/router/health").status_code == 401
+        assert client.get("/api/v1/internal/router/health", headers={"X-API-Key": router_key}).json()["status"] == "ok"
+        assert client.post(f"{base}/101/memories", headers=headers("one"), json=lesson).status_code == 401
+        first = headers("one") | {"X-API-Key": router_key}
+        second = headers("two") | {"X-API-Key": router_key}
+        assert client.post(f"{base}/103/memories", headers=first, json=lesson).status_code == 404
+        assert client.post(f"{base}/101/retrieve", headers=first | {"Idempotency-Key": str(uuid4())}, json=query).json()["variables"] == {}
+        stored = client.post(f"{base}/101/memories", headers=first, json=lesson)
+        assert stored.status_code == 200, stored.text
+        steps = len(relay)
+        assert steps and {call[0] for call in relay} == {first["Authorization"]}
+        assert client.post(f"{base}/101/memories", headers=first, json=lesson).json() == stored.json()
+        assert client.post(f"{base}/101/memories", headers=second | {"Idempotency-Key": first["Idempotency-Key"]}, json=lesson).status_code == 409
+        assert len(relay) == steps
+        recalled = client.post(f"{base}/101/retrieve", headers=first | {"Idempotency-Key": str(uuid4())}, json=query)
+        assert recalled.status_code == 200, recalled.text
+        assert "统一使用 pnpm" in recalled.json()["variables"]["semantic_memory"]
+        assert client.post(f"{base}/102/retrieve", headers=second, json=query).json()["variables"] == {}
+        assert client.get("/api/v1/graphs/router", headers=headers("two")).status_code == 404
+        assert all(call[0] == first["Authorization"] for call in relay)
+
+
 def test_concurrent_requests_keep_their_tokens(acu_app, monkeypatch, relay):
     post = requests.Session.post
     barrier = Barrier(2)

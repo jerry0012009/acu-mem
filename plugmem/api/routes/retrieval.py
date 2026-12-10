@@ -130,8 +130,14 @@ def _parse_value_funcs(body: Union[RetrieveRequest, ReasonRequest]):
 @router.post("/{graph_id}/retrieve", response_model=RetrieveResponse)
 @acu_request_worker
 def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
-    graph = _get_graph(graph_id)
-    use_planner = current_acu_request.get() is None
+    request = current_acu_request.get()
+    try:
+        graph = _get_graph(graph_id)
+    except HTTPException:
+        if request and request.router_lifecycle:
+            return RetrieveResponse(mode="semantic_memory", reasoning_prompt=[], variables={})
+        raise
+    use_planner = request is None
 
     tag_rel, sem_rel, proc_rel, sub_rel, ep_rel = _parse_value_funcs(body)
 

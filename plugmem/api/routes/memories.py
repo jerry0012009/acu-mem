@@ -6,9 +6,9 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 
 from plugmem.api.auth import require_api_key
-from plugmem.api.dependencies import get_embedder, get_graph_manager, get_llm
+from plugmem.api.dependencies import api_lock, get_embedder, get_graph_manager, get_llm
 from plugmem.api.schemas import MemoryInsertRequest, MemoryInsertResponse
-from plugmem.clients.acu import acu_request_worker
+from plugmem.clients.acu import acu_request_worker, current_acu_request
 from plugmem.core.memory import Memory
 from plugmem.graph_manager import GraphManager
 
@@ -25,10 +25,17 @@ def _manager() -> GraphManager:
 def insert_memories(graph_id: str, body: MemoryInsertRequest) -> MemoryInsertResponse:
     gm = _manager()
 
-    try:
-        graph = gm.get_graph(graph_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail=f"Graph '{graph_id}' not found")
+    request = current_acu_request.get()
+    if request and request.router_lifecycle and body.mode != "trajectory":
+        raise HTTPException(status_code=422, detail="Router learning requires a trajectory")
+    with api_lock:
+        try:
+            graph = gm.get_graph(graph_id)
+        except KeyError:
+            if not request or not request.router_lifecycle:
+                raise HTTPException(status_code=404, detail=f"Graph '{graph_id}' not found") from None
+            gm.create_graph(graph_id)
+            graph = gm.get_graph(graph_id)
 
     if body.mode == "trajectory":
         return _insert_trajectory(graph, body)
@@ -55,10 +62,19 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
     )
     for step in body.steps:
         mem.append(action_t0=step.action, observation_t1=step.observation)
+    request = current_acu_request.get()
+    if request and request.router_lifecycle and body.steps[-1].observation:
+        # In PlugMem a step's observation follows its action. The terminal
+        # observation needs one last link to become an episodic observation.
+        mem.append(action_t0="", observation_t1="")
     mem.close()
-    graph.insert(mem)
-
-    stats = graph.storage.get_graph_stats(graph.graph_id)
+    if request and request.router_lifecycle:
+        for kind in ("semantic", "procedural"):
+            for item in mem.memory[kind]:
+                item.setdefault("confidence", 0.6)
+    with api_lock:
+        graph.insert(mem)
+        stats = graph.storage.get_graph_stats(graph.graph_id)
     return MemoryInsertResponse(status="ok", stats=stats)
 
 
