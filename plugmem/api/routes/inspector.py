@@ -302,6 +302,7 @@ def recall_trace(graph_id: str, body: RecallTraceRequest) -> RecallTraceResponse
             selected_semantic_ids=(result.get("selected") or {}).get("semantic_ids", []) or [],
             selected_procedural_ids=(result.get("selected") or {}).get("procedural_ids", []) or [],
             n_messages=len(result.get("rendered_prompt") or []),
+            embedding=result.get("observation_embedding"),
         )
     except ACUInferenceError:
         raise

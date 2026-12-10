@@ -33,6 +33,7 @@ def _write_audit(
     audit: Dict[str, Any],
     mode: str,
     n_messages: int,
+    observation_embedding: list[float] | None = None,
 ) -> None:
     """Write recall audit and surface ACU inference failures."""
     try:
@@ -54,6 +55,7 @@ def _write_audit(
                 selected_semantic_ids=audit.get("selected_semantic_ids", []),
                 selected_procedural_ids=audit.get("selected_procedural_ids", []),
                 n_messages=n_messages,
+                embedding=observation_embedding,
             )
     except ACUInferenceError:
         raise
@@ -166,7 +168,8 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     mode = result.get("mode", "semantic_memory")
     audit = _audit_from_trace(result)
 
-    _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages))
+    _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
+                 observation_embedding=result.get("observation_embedding"))
 
     return RetrieveResponse(
         mode=mode,
@@ -208,7 +211,8 @@ def reason(graph_id: str, body: ReasonRequest) -> ReasonResponse:
     with with_phase("reason"):
         reasoning = graph.llm.complete(messages=messages)
 
-    _write_audit(graph, endpoint="reason", body=body, audit=audit, mode=mode, n_messages=len(messages))
+    _write_audit(graph, endpoint="reason", body=body, audit=audit, mode=mode, n_messages=len(messages),
+                 observation_embedding=result.get("observation_embedding"))
 
     from plugmem.api.logging_ctx import current_log_ctx
     ctx = current_log_ctx.get()

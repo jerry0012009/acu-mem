@@ -323,6 +323,67 @@ def test_router_compact_batches_evidence_and_replays_the_original_receipt(acu_ap
         }
 
 
+@pytest.mark.parametrize("distinct_subgoal", [False, True])
+def test_router_recall_shares_query_vectors_with_procedures_and_audit(
+    acu_app, relay, monkeypatch, tmp_path, distinct_subgoal,
+):
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "recall-chroma"))
+    deps.get_config.cache_clear()
+    original_post = requests.Session.post
+    inputs = []
+
+    def provider(session, url, **kwargs):
+        if url.endswith("/embeddings"):
+            inputs.append(json_module.loads(kwargs["data"])["input"])
+        return original_post(session, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    observation = "Which tool installs dependencies?"
+    subgoal = "Verify the lockfile"
+    query = {"observation": observation, "session_id": "recall-fixture"}
+    if distinct_subgoal:
+        query["subgoal"] = subgoal
+    expected_input = [observation, subgoal] if distinct_subgoal else observation
+    caller = headers("one") | {"X-API-Key": router_key}
+    path = "/api/v1/internal/router/users/101/retrieve"
+    with TestClient(acu_app) as client:
+        assert client.post("/api/v1/graphs", headers=headers("one"), json={"graph_id": "router"}).status_code == 201
+        seeded = client.post("/api/v1/graphs/router/memories", headers=headers("one"), json={
+            "mode": "structured",
+            "semantic": [{"semantic_memory": "Use yarn", "confidence": 0.9}],
+            "procedural": [{"subgoal": subgoal, "procedural_memory": "Check yarn.lock", "confidence": 0.9}],
+        })
+        assert seeded.status_code == 200, seeded.text
+        before = len(relay)
+        inputs.clear()
+        recalled = client.post(path, headers=caller, json=query)
+        assert recalled.status_code == 200, recalled.text
+        assert "Use yarn" in recalled.json()["variables"]["semantic_memory"]
+        assert "Check yarn.lock" in recalled.json()["variables"]["procedural_memory"]
+        assert inputs == [expected_input]
+        assert len(relay) == before + 1
+        assert relay[-1][0] == caller["Authorization"]
+        assert client.post(path, headers=caller, json=query).json() == recalled.json()
+        assert inputs == [expected_input]
+        audit = client.get("/api/v1/graphs/router/recalls", headers=headers("one")).json()
+        assert audit["count"] == 1
+        assert audit["recalls"][0]["selected_semantic_ids"] == [0]
+        assert audit["recalls"][0]["selected_procedural_ids"] == [0]
+        with closing(connect(tmp_path / "ledger.sqlite3")) as ledger:
+            assert ledger.execute("SELECT endpoint FROM model_steps WHERE operation_id=?", (
+                caller["Idempotency-Key"],
+            )).fetchall() == [("embeddings",)]
+        fresh = headers("one") | {"X-API-Key": router_key}
+        assert client.post(path, headers=fresh, json=query).status_code == 200
+        assert inputs == [expected_input, expected_input]
+
+
 def test_concurrent_requests_keep_their_tokens(acu_app, monkeypatch, relay):
     post = requests.Session.post
     barrier = Barrier(2)
