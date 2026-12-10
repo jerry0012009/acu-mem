@@ -33,6 +33,7 @@ class ACURequest:
     operation_id: str | None = None
     ledger: ACULedger | None = None
     step: int = 0
+    router_lifecycle: bool = False
 
     def revoke(self) -> None:
         self.bearer = None

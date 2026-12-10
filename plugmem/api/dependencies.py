@@ -43,6 +43,8 @@ def get_config() -> PlugMemConfig:
             os.getenv("PLUGMEM_ACU_TENANT_KEYS", ""),
             os.getenv("ACU_MEM_SERVICE_KEY", ""),
             os.getenv("PLUGMEM_ACU_STATE_PATH", ""),
+            os.getenv("PLUGMEM_ROUTER_KEY", ""),
+            Path(accounts).read_text() if (accounts := os.getenv("PLUGMEM_ROUTER_ACCOUNTS_FILE")) else "{}",
         )
     return PlugMemConfig(
         llm_base_url=os.getenv("LLM_BASE_URL", ""),

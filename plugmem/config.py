@@ -15,11 +15,13 @@ class ACUConfig:
     tenant_keys: dict[str, str] = field(repr=False)
     service_key: str = field(repr=False)
     state_path: str
+    router_key: str = field(default="", repr=False)
+    router_accounts: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def parse(
         cls, base_url: str, llm_model: str, embedding_model: str, tenant_keys: str,
-        service_key: str, state_path: str,
+        service_key: str, state_path: str, router_key: str = "", router_accounts: str = "{}",
     ) -> ACUConfig:
         try:
             url = urlsplit(base_url)
@@ -55,7 +57,20 @@ class ACUConfig:
             raise ValueError("ACU_MEM_SERVICE_KEY must be a distinct private ingress credential")
         if not state_path.startswith("/"):
             raise ValueError("PLUGMEM_ACU_STATE_PATH must be an absolute persistent operation ledger path")
-        return cls(base_url.rstrip("/"), llm_model, embedding_model, keys, service_key, state_path)
+        accounts = json.loads(router_accounts)
+        if not isinstance(accounts, dict) or any(
+            not re.fullmatch(r"[1-9][0-9]{0,17}", user)
+            or not isinstance(tenant, str) or tenant not in keys
+            for user, tenant in accounts.items()
+        ) or len(set(accounts.values())) != len(accounts):
+            raise ValueError("Expected a one-to-one ACU account to tenant mapping")
+        if (router_key or accounts) and (
+            not re.fullmatch(r"[A-Za-z0-9_-]{32,}", router_key)
+            or router_key in keys.values() or router_key == service_key or not accounts
+        ):
+            raise ValueError("Router lifecycle requires a distinct key and verified account mappings")
+        return cls(base_url.rstrip("/"), llm_model, embedding_model, keys, service_key, state_path,
+                   router_key, accounts)
 
 
 @dataclass
