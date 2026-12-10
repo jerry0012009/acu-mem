@@ -1,0 +1,23 @@
+[Unit]
+Description=ACU preferences read-only Chroma adapter
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/plugmem/preferences_reader.py --db /var/lib/plugmem/chroma/chroma.sqlite3 --accounts /etc/plugmem/preferences-accounts.json --socket /root/jerry/claw-router/deploy/alpha/.acu-preferences/wiki.sock
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/root/jerry/claw-router/deploy/alpha/.acu-preferences
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+TasksMax=12
+
+[Install]
+WantedBy=multi-user.target
