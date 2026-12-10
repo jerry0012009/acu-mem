@@ -370,6 +370,9 @@ class MemoryGraph:
 
         # 1. Episodic nodes
         episodic_nodes: List[List[EpisodicNode]] = []
+        embedded_episodes = memory.memory_embedding.get("episodic")
+        episodic_embeddings = None if embedded_episodes is None else iter(embedded_episodes)
+        episodic_batch = []
         for i, trajectory in enumerate(memory.memory["episodic"]):
             episodic_nodes.append([])
             for step in trajectory:
@@ -394,17 +397,24 @@ class MemoryGraph:
                 if sid is not None:
                     self.session_ids.setdefault(sid, []).append(epis_node)
 
-                self.storage.add_episodic(
-                    self.graph_id,
-                    episodic_id=epis_id,
-                    observation=epis_node.observation,
-                    action=epis_node.action,
-                    time=epis_node.time,
-                    session_id=sid,
-                    subgoal=epis_node.subgoal,
-                    state=epis_node.state,
-                    reward=epis_node.reward,
-                )
+                row = {
+                    "episodic_id": epis_id,
+                    "observation": epis_node.observation,
+                    "action": epis_node.action,
+                    "time": epis_node.time,
+                    "session_id": sid,
+                    "subgoal": epis_node.subgoal,
+                    "state": epis_node.state,
+                    "reward": epis_node.reward,
+                }
+                if episodic_embeddings is None:
+                    self.storage.add_episodic(self.graph_id, **row)
+                else:
+                    row["embedding"] = next(episodic_embeddings)
+                    episodic_batch.append(row)
+
+        for offset in range(0, len(episodic_batch), 500):
+            self.storage.add_episodic_batch(self.graph_id, episodic_batch[offset:offset + 500])
 
         all_episodic_ids = [n.episodic_id for group in episodic_nodes for n in group]
 
@@ -432,8 +442,11 @@ class MemoryGraph:
             # Link episodic nodes
             traj_num = sem_item.get("trajectory_num", 0)
             turn_num = sem_item.get("turn_num", 0)
-            if traj_num < len(episodic_nodes) and turn_num < len(episodic_nodes[traj_num]):
-                sem_node.episodic_nodes.append(episodic_nodes[traj_num][turn_num])
+            if traj_num < len(episodic_nodes) and (
+                turn_num is None or turn_num < len(episodic_nodes[traj_num])
+            ):
+                episodes = episodic_nodes[traj_num]
+                sem_node.episodic_nodes = list(episodes) if turn_num is None else [episodes[turn_num]]
             else:
                 sem_node.episodic_nodes = [n for group in episodic_nodes for n in group]
 
@@ -509,18 +522,23 @@ class MemoryGraph:
 
             subgoal_str = proc_item["subgoal"]
             subgoal_embedding = proc_emb_item["subgoal"]
-            proc_embedding = self.embedder.embed(proc_str)
+            precomputed_procedure = proc_emb_item.get("procedural_memory")
+            proc_embedding = precomputed_procedure
+            if precomputed_procedure is None:
+                proc_embedding = self.embedder.embed(proc_str)
 
             # Find or create subgoal
             subgoal_node = self.subgoal2node.get(subgoal_str)
             is_new_subgoal = subgoal_node is None
             if subgoal_node is not None:
                 # Merge subgoal
-                merged_str = get_new_subgoal(
-                    self.consolidation_llm, subgoal_node.get_subgoal(), subgoal_str,
-                    prompts=self.prompts, graph_id=self.graph_id,
-                )
-                subgoal_node.embedding = self.embedder.embed(merged_str)
+                if precomputed_procedure is None:
+                    merged_str = get_new_subgoal(
+                        self.consolidation_llm, subgoal_node.get_subgoal(), subgoal_str,
+                        prompts=self.prompts, graph_id=self.graph_id,
+                    )
+                    subgoal_embedding = self.embedder.embed(merged_str)
+                subgoal_node.embedding = subgoal_embedding
                 subgoal_node.time = self.procedural_time
             else:
                 sg_id = len(self.subgoal_nodes)

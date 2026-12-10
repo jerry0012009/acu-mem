@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json as json_module
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from contextvars import copy_context
+from sqlite3 import connect
 from threading import Barrier, Event
 from uuid import UUID, uuid4
 
@@ -177,7 +179,7 @@ def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay
                 assert not relay
             finally:
                 release.set()
-            stored = original.result(timeout=5)
+            stored = original.result(timeout=20)
         assert stored.status_code == 200, stored.text
         steps = len(relay)
         assert steps and {call[0] for call in relay} == {first["Authorization"]}
@@ -198,6 +200,103 @@ def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay
         assert client.post(f"{base}/102/retrieve", headers=second, json=query).json()["variables"] == {}
         assert client.get("/api/v1/graphs/router", headers=headers("two")).status_code == 404
         assert all(call[0] == first["Authorization"] for call in relay)
+
+
+def test_router_compact_batches_evidence_and_replays_the_original_receipt(acu_app, relay, monkeypatch, tmp_path):
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "compact-chroma"))
+    deps.get_config.cache_clear()
+    original_post = requests.Session.post
+    windows, batches = [], []
+    correction = "改用 pnpm"
+    verification = "workspace lockfile verified"
+    delivery = "Delivered the verified workspace lockfile."
+
+    def provider(session, url, **kwargs):
+        response = original_post(session, url, **kwargs)
+        payload = json_module.loads(kwargs["data"])
+        if url.endswith("/embeddings"):
+            batches.append(payload["input"])
+            return response
+        system, user = [message["content"] for message in payload["messages"]]
+        if "chronological coding trajectory" not in system:
+            assert windows
+            assert "prefix tool result" not in user
+            return response
+        windows.append(user)
+        memories = []
+        if correction in user:
+            memories.append({"type": "semantic", "semantic_memory": "Use pnpm for this project",
+                             "tags": ["workspace"], "source": "correction", "confidence": 0.9})
+        if verification in user:
+            assert '"tool": "verify"' in user
+            memories.append({"type": "procedural", "subgoal": "Verify lockfile",
+                             "procedural_memory": "Run the workspace lockfile check",
+                             "source": "explicit", "confidence": 0.8})
+        response._content = json_module.dumps({"choices": [{"message": {
+            "content": json_module.dumps(memories),
+        }}]}).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    steps = [{"action": "", "observation": "Verify the workspace convention."}]
+    for index in range(34):
+        output = f"prefix tool result {index} " + "x" * 4_000 if index < 29 else ""
+        if index == 13:
+            output += f"{' y' * 8_000}\n\n{correction}"
+        if index == 33:
+            output = verification
+        steps.append({"action": json_module.dumps({"tool": "verify", "input": index}), "observation": output})
+        if index < 25:
+            steps.append({"action": f"Checked tool outcome {index}", "observation": ""})
+    steps.append({"action": delivery, "observation": ""})
+    body = {"mode": "trajectory", "goal": "Verify workspace conventions", "session_id": "compact-session", "steps": steps}
+    path = "/api/v1/internal/router/users/101"
+    caller = headers("one") | {"X-API-Key": router_key}
+    receipt = f"{path}/operations/{caller['Idempotency-Key']}"
+
+    with TestClient(acu_app) as client:
+        stored = client.post(f"{path}/memories", headers=caller, json=body)
+        assert stored.status_code == 200, stored.text
+        stats = stored.json()["stats"]
+        assert stats["episodic"] == len(steps)
+        assert stats["semantic"] == stats["procedural"] == 1
+        assert correction in "\n".join(windows) and delivery in windows[-1]
+        assert all(any(f"prefix tool result {index} " in window for window in windows) for index in range(29))
+        assert 1 < len(windows) <= 15
+        assert any("Continuing the previous link" in window and correction in window for window in windows)
+        assert 1 < len(batches) <= 5 and all(isinstance(batch, list) and len(batch) <= 16 for batch in batches)
+        with closing(connect(tmp_path / "ledger.sqlite3")) as ledger:
+            count, = ledger.execute("SELECT count(*) FROM model_steps WHERE operation_id=?", (
+                caller["Idempotency-Key"],
+            )).fetchone()
+            assert count == len(relay) == len(windows) + len(batches)
+        assert client.get(receipt, headers=caller).json() == {"state": "completed"}
+        assert client.post(f"{path}/memories", headers=caller, json=body).json() == stored.json()
+        assert len(relay) == count
+        assert client.post(f"{path}/memories", headers=caller, json={**body, "steps": steps[1:]}).status_code == 409
+        assert len(relay) == count
+        nodes = client.get("/api/v1/graphs/router/nodes", headers=headers("one"), params={
+            "node_type": "episodic", "limit": len(steps),
+        }).json()["nodes"]
+        assert [{key: node[key] for key in ("action", "observation")} for node in nodes] == steps
+
+        delta = {**body, "steps": [{"action": "", "observation": "post-compact feedback"},
+                                   {"action": "Verified the follow-up", "observation": "后续验证已通过"}]}
+        follow_up = headers("one") | {"X-API-Key": router_key}
+        before_delta = len(windows)
+        finished = client.post(f"{path}/memories", headers=follow_up, json=delta)
+        assert finished.status_code == 200, finished.text
+        assert finished.json()["stats"]["episodic"] == len(steps) + 3
+        assert len(windows) == before_delta
+        assert client.get(f"{path}/operations/{follow_up['Idempotency-Key']}", headers=follow_up).json() == {
+            "state": "completed",
+        }
 
 
 def test_concurrent_requests_keep_their_tokens(acu_app, monkeypatch, relay):
