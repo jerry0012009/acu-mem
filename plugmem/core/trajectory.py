@@ -78,7 +78,9 @@ def _embed_trajectory(mem: Memory) -> None:
     procedural = mem.memory["procedural"]
     texts = list(dict.fromkeys([
         *episodic,
-        *(text for item in semantic for text in [item["semantic_memory"], *item["tags"]]),
+        *(text for item in semantic for text in [
+            item["semantic_memory"], *(tag for tag in item["tags"] if tag not in mem.existing_tags),
+        ]),
         *(item[field] for item in procedural for field in ("subgoal", "procedural_memory")),
     ]))
     vectors = {}
@@ -87,7 +89,10 @@ def _embed_trajectory(mem: Memory) -> None:
         vectors.update(zip(batch, mem.embedder.embed_batch(batch), strict=True))
     mem.memory_embedding["episodic"] = [vectors[text] for text in episodic]
     mem.memory_embedding["semantic"] = [
-        {"semantic_memory": vectors[item["semantic_memory"]], "tags": [vectors[tag] for tag in item["tags"]]}
+        {
+            "semantic_memory": vectors[item["semantic_memory"]],
+            "tags": [None if tag in mem.existing_tags else vectors[tag] for tag in item["tags"]],
+        }
         for item in semantic
     ]
     mem.memory_embedding["procedural"] = [

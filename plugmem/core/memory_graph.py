@@ -454,6 +454,8 @@ class MemoryGraph:
             for tag_str, tag_emb in zip(sem_item["tags"], sem_emb_item["tags"]):
                 tag_node = self.tag2node.get(tag_str)
                 if tag_node is None:
+                    if tag_emb is None:
+                        tag_emb = self.embedder.embed(tag_str)
                     tag_id = len(self.tag_nodes)
                     tag_node = TagNode(
                         tag=tag_str, tag_id=tag_id,

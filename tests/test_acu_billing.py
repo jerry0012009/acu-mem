@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json as json_module
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from contextvars import copy_context
@@ -339,9 +340,17 @@ def test_router_recall_shares_query_vectors_with_procedures_and_audit(
     inputs = []
 
     def provider(session, url, **kwargs):
+        response = original_post(session, url, **kwargs)
         if url.endswith("/embeddings"):
-            inputs.append(json_module.loads(kwargs["data"])["input"])
-        return original_post(session, url, **kwargs)
+            payload = json_module.loads(kwargs["data"])["input"]
+            inputs.append(payload)
+            texts = payload if isinstance(payload, list) else [payload]
+            body = response.json()
+            for text, row in zip(texts, body["data"], strict=True):
+                if text == "Use npm":
+                    row["embedding"] = [0.8, 0.6]
+            response._content = json_module.dumps(body).encode()
+        return response
 
     monkeypatch.setattr(requests.Session, "post", provider)
     observation = "Which tool installs dependencies?"
@@ -356,15 +365,21 @@ def test_router_recall_shares_query_vectors_with_procedures_and_audit(
         assert client.post("/api/v1/graphs", headers=headers("one"), json={"graph_id": "router"}).status_code == 201
         seeded = client.post("/api/v1/graphs/router/memories", headers=headers("one"), json={
             "mode": "structured",
-            "semantic": [{"semantic_memory": "Use yarn", "confidence": 0.9}],
+            "semantic": [
+                {"semantic_memory": "Use npm", "confidence": 0.9},
+                {"semantic_memory": "Use yarn", "confidence": 0.9},
+            ],
             "procedural": [{"subgoal": subgoal, "procedural_memory": "Check yarn.lock", "confidence": 0.9}],
         })
         assert seeded.status_code == 200, seeded.text
+        deps.reset_singletons()
         before = len(relay)
         inputs.clear()
         recalled = client.post(path, headers=caller, json=query)
         assert recalled.status_code == 200, recalled.text
-        assert "Use yarn" in recalled.json()["variables"]["semantic_memory"]
+        assert re.findall(r"Use (?:yarn|npm)", recalled.json()["variables"]["semantic_memory"]) == [
+            "Use yarn", "Use npm",
+        ]
         assert "Check yarn.lock" in recalled.json()["variables"]["procedural_memory"]
         assert inputs == [expected_input]
         assert len(relay) == before + 1
@@ -373,7 +388,7 @@ def test_router_recall_shares_query_vectors_with_procedures_and_audit(
         assert inputs == [expected_input]
         audit = client.get("/api/v1/graphs/router/recalls", headers=headers("one")).json()
         assert audit["count"] == 1
-        assert audit["recalls"][0]["selected_semantic_ids"] == [0]
+        assert audit["recalls"][0]["selected_semantic_ids"] == [1, 0]
         assert audit["recalls"][0]["selected_procedural_ids"] == [0]
         with closing(connect(tmp_path / "ledger.sqlite3")) as ledger:
             assert ledger.execute("SELECT endpoint FROM model_steps WHERE operation_id=?", (
@@ -406,6 +421,102 @@ def test_concurrent_requests_keep_their_tokens(acu_app, monkeypatch, relay):
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert all(response.status_code == 200 for response in pool.map(insert, CALLER_TOKENS))
     assert {call[0] for call in relay} == {f"Bearer {token}" for token in CALLER_TOKENS.values()}
+
+
+@pytest.mark.parametrize("long_trajectory", [False, True])
+def test_router_learning_reuses_exact_vectors_and_skips_existing_tags(
+    acu_app, relay, monkeypatch, tmp_path, long_trajectory,
+):
+    from plugmem.core import memory, trajectory
+
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "learning-chroma"))
+    deps.get_config.cache_clear()
+    original_post = requests.Session.post
+    inputs = []
+
+    def provider(session, url, **kwargs):
+        if url.endswith("/embeddings"):
+            inputs.append(json_module.loads(kwargs["data"])["input"])
+        return original_post(session, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    for name in ("get_subgoal", "get_reward", "get_state"):
+        monkeypatch.setattr(memory, name, lambda *args, **kwargs: "shared subgoal")
+    monkeypatch.setattr(memory, "get_procedural", lambda *args, **kwargs: ("new procedure", "shared subgoal", 0))
+
+    def fact(*args, **kwargs):
+        return {"semantic_memory": "new fact", "tags": ["existing tag", "new tag"], "type": "semantic"}
+
+    monkeypatch.setattr(memory, "get_semantic", lambda *args: [fact()])
+    monkeypatch.setattr(trajectory, "extract_trajectory_memories", lambda *args: [fact()])
+    tenant = headers("one")
+    caller = headers("one") | {"X-API-Key": router_key}
+    path = "/api/v1/internal/router/users/101"
+    step = {"observation": "same observation", "action": "same action"}
+    body = {"mode": "trajectory", "goal": "fixture goal", "steps": [step] * (9 if long_trajectory else 2)}
+    with TestClient(acu_app) as client:
+        assert client.post("/api/v1/graphs", headers=tenant, json={"graph_id": "router"}).status_code == 201
+        seeded = client.post("/api/v1/graphs/router/memories", headers=tenant, json={
+            "mode": "structured", "semantic": [{"semantic_memory": "stored fact", "tags": ["existing tag"]}],
+        })
+        assert seeded.status_code == 200
+        inputs.clear()
+        result = client.post(f"{path}/memories", headers=caller, json=body)
+        assert result.status_code == 200, result.text
+        if long_trajectory:
+            assert inputs == [["same observation\nsame action", "new fact", "new tag"]]
+        else:
+            assert len(inputs) == 6
+            assert set(item[0] if isinstance(item, list) else item for item in inputs) == {
+                "shared subgoal", "new fact", "new tag", "new procedure",
+                "same observation\nsame action", "same observation\n",
+            }
+        original_inputs = inputs.copy()
+        assert client.post(f"{path}/memories", headers=caller, json=body).json() == result.json()
+        assert inputs == original_inputs
+        assert result.json()["stats"]["tag"] == 2
+
+
+def test_learning_embedding_memo_checks_scope_and_does_not_cache_failure(acu_app, relay, monkeypatch):
+    from plugmem.api import auth
+    from plugmem.clients.acu import current_acu_request
+
+    original_post = requests.Session.post
+    calls = []
+
+    def provider(session, url, **kwargs):
+        inputs = json_module.loads(kwargs["data"])["input"]
+        calls.append(inputs)
+        if inputs == "retry" and calls.count("retry") == 1:
+            raise requests.Timeout()
+        return original_post(session, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    monkeypatch.setattr(auth, "_inference_path", re.compile(r"/api/v1/test-learning-memo"))
+
+    @acu_app.post("/api/v1/test-learning-memo")
+    async def test_route():
+        request = current_acu_request.get()
+        request.learning_embeddings = {}
+        with pytest.raises(ACUInferenceError, match="unavailable"):
+            deps.get_embedder().embed("retry")
+        first = deps.get_embedder().embed("retry")
+        first[0] = 999
+        assert deps.get_embedder().embed_batch(["retry", "batch miss", "batch miss"]) == [[1., 0.]] * 3
+        assert deps.get_embedder().embed("batch miss") == [1., 0.]
+        return {"ok": True}
+
+    with TestClient(acu_app) as client:
+        for tenant in ("one", "one", "two"):
+            calls.clear()
+            assert client.post("/api/v1/test-learning-memo", headers=headers(tenant), json={}).status_code == 200
+            assert calls == ["retry", "retry", ["batch miss"]]
 
 
 def test_missing_credentials_and_deferred_work_fail_closed(acu_app, relay):
