@@ -127,6 +127,30 @@ def test_two_callers_use_their_own_bearers_and_graphs(acu_app, relay):
         assert usage["completions"]["total_tokens"] == 5
 
 
+def test_chat_waits_for_router_recovery_with_one_original_model_step(acu_app, relay, monkeypatch):
+    original_post = requests.Session.post
+    attempts = []
+
+    def shared_router(session, url, **kwargs):
+        assert url.endswith("/chat/completions")
+        attempts.append(kwargs["headers"]["Idempotency-Key"])
+        header_deadline = 45
+        fallback_response_time = 35
+        if kwargs["timeout"] <= header_deadline + fallback_response_time:
+            raise requests.ReadTimeout()
+        assert kwargs["timeout"] < 130
+        return original_post(session, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "post", shared_router)
+    caller = headers("one")
+    with TestClient(acu_app) as client:
+        response = client.post("/api/v1/extract", headers=caller, json=EXTRACT)
+        assert response.status_code == 200
+        duplicate = client.post("/api/v1/extract", headers=caller, json=EXTRACT)
+        assert duplicate.json() == response.json()
+    assert len(attempts) == len(relay) == 1
+
+
 def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay, monkeypatch, tmp_path):
     router_key = "synthetic-router-lifecycle-key-fixture"
     accounts = tmp_path / "accounts.json"

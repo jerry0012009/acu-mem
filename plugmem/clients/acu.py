@@ -18,6 +18,9 @@ from plugmem.clients.llm import LLMClient
 from plugmem.config import ACUConfig
 
 
+ACU_CHAT_READ_TIMEOUT_SECONDS = 120
+
+
 class ACUInferenceError(RuntimeError):
     def __init__(self, status: int, detail: str, **recovery):
         super().__init__(detail)
@@ -165,7 +168,7 @@ class ACULLMClient(LLMClient):
         return self._relay.post("chat/completions", {
             "model": self.model, "messages": messages, "temperature": temperature,
             "top_p": top_p, "max_tokens": max_tokens,
-        }, timeout=60, decode=decode)
+        }, timeout=ACU_CHAT_READ_TIMEOUT_SECONDS, decode=decode)
 
 
 class ACUEmbeddingClient(EmbeddingClient):
