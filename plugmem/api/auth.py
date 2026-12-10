@@ -22,6 +22,7 @@ _uuid4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _inference_path = re.compile(r"/api/v1/(?:extract|graphs/[^/]+/(?:memories|retrieve|reason|recall_trace|consolidate))")
 _receipt_path = re.compile(rf"/api/v1/acu/operations/({_uuid4})/steps/([1-9][0-9]{{0,8}})")
 _router_path = re.compile(r"/api/v1/internal/router/users/([1-9][0-9]{0,17})/(retrieve|memories)")
+_router_operation_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]{{0,17}})/operations/({_uuid4})")
 _router_health = "/api/v1/internal/router/health"
 _max_operation_bytes = 16 * 1024 * 1024
 
@@ -67,14 +68,15 @@ class ACURequestMiddleware:
         authorization = [value for name, value in headers if name == b"authorization"]
         tenant = None
         router_path = _router_path.fullmatch(scope["path"])
-        if router_path:
+        router_operation = _router_operation_path.fullmatch(scope["path"])
+        if router_match := router_path or router_operation:
             if not config.router_key or len(keys) != 1 or not compare_digest(keys[0], config.router_key.encode("ascii")):
                 await JSONResponse({"detail": "A Router API key is required"}, status_code=401)(scope, receive, send)
                 return
-            if scope["method"] != "POST":
+            if scope["method"] != ("POST" if router_path else "GET"):
                 await JSONResponse({"detail": "Method not allowed"}, status_code=405)(scope, receive, send)
                 return
-            tenant = config.router_accounts.get(router_path[1])
+            tenant = config.router_accounts.get(router_match[1])
             if tenant is None:
                 await JSONResponse({"detail": "ACU Router graph unavailable"}, status_code=404)(scope, receive, send)
                 return
@@ -109,6 +111,18 @@ class ACURequestMiddleware:
             await send(message)
 
         try:
+            if router_operation:
+                ledger = get_acu_ledger(config.state_path)
+                caller_mac = ledger.caller_mac(config.service_key, tenant, caller)
+                operation_status = await to_thread.run_sync(
+                    ledger.operation_status, (tenant, router_operation[2]), caller_mac,
+                )
+                if operation_status is None:
+                    response = JSONResponse({"detail": "ACU operation unavailable"}, status_code=404)
+                else:
+                    response = JSONResponse({"state": operation_status})
+                await response(sanitized_scope, receive, send_without_credentials)
+                return
             if router_path and scope["method"] == "POST":
                 # Bind the ledger to the account-specific internal route before
                 # forwarding to the regular ACU graph handlers.

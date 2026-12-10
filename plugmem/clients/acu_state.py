@@ -89,6 +89,15 @@ class ACULedger:
         with self.connect() as db:
             db.execute("UPDATE operations SET result=? WHERE tenant=? AND operation_id=?", (result, *scope))
 
+    def operation_status(self, scope: tuple[str, str], caller_mac: bytes) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT caller_mac, result IS NOT NULL FROM operations WHERE tenant=? AND operation_id=?", scope,
+            ).fetchone()
+        if row and compare_digest(row[0], caller_mac):
+            return "completed" if row[1] else "reserved"
+        return None
+
     def find_step(self, scope: tuple[str, str], caller_mac: bytes, step: int) -> str | None:
         with self.connect() as db:
             row = db.execute(

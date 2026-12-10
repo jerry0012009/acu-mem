@@ -133,8 +133,14 @@ def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
     deps.get_config.cache_clear()
     original_post = requests.Session.post
+    entered, release = Event(), Event()
+    pause_provider = Event()
 
     def provider(session, url, **kwargs):
+        if pause_provider.is_set():
+            pause_provider.clear()
+            entered.set()
+            assert release.wait(5)
         response = original_post(session, url, **kwargs)
         if url.endswith("/chat/completions"):
             user_context = json_module.loads(kwargs["data"])["messages"][-1]["content"]
@@ -160,10 +166,29 @@ def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay
         second = headers("two") | {"X-API-Key": router_key}
         assert client.post(f"{base}/103/memories", headers=first, json=lesson).status_code == 404
         assert client.post(f"{base}/101/retrieve", headers=first | {"Idempotency-Key": str(uuid4())}, json=query).json()["variables"] == {}
-        stored = client.post(f"{base}/101/memories", headers=first, json=lesson)
+        receipt = f"{base}/101/operations/{first['Idempotency-Key']}"
+        pause_provider.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            original = pool.submit(client.post, f"{base}/101/memories", headers=first, json=lesson)
+            try:
+                assert entered.wait(5)
+                assert client.get(receipt, headers=first).json() == {"state": "reserved"}
+                assert client.post(f"{base}/101/memories", headers=first, json=lesson).status_code == 409
+                assert not relay
+            finally:
+                release.set()
+            stored = original.result(timeout=5)
         assert stored.status_code == 200, stored.text
         steps = len(relay)
         assert steps and {call[0] for call in relay} == {first["Authorization"]}
+        assert client.get(receipt, headers=headers("one")).status_code == 401
+        assert client.get(receipt, headers=second).status_code == 404
+        assert client.get(receipt.replace("/101/", "/102/"), headers=first).status_code == 404
+        assert client.post(receipt, headers=first).status_code == 405
+        assert client.get(f"{base}/101/operations/{uuid4()}", headers=first).status_code == 404
+        checkpoint = client.get(receipt, headers=first)
+        assert checkpoint.headers["cache-control"] == "no-store"
+        assert checkpoint.json() == {"state": "completed"}
         assert client.post(f"{base}/101/memories", headers=first, json=lesson).json() == stored.json()
         assert client.post(f"{base}/101/memories", headers=second | {"Idempotency-Key": first["Idempotency-Key"]}, json=lesson).status_code == 409
         assert len(relay) == steps
