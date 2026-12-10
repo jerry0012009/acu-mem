@@ -224,7 +224,7 @@ def require_token_drain(gate, caller):
                                 capture_output=True, timeout=450)
         counts = json.loads(result.stdout)
         check(set(counts) == {"missing_requests", "missing_learning", "learning", "background_window",
-                             "requests", "outbox", "private_outbox", "model_settlement"}
+                             "requests", "outbox", "private_learning", "private_outbox", "model_settlement"}
               and all(type(count) is int and count == 0 for count in counts.values()),
               "Token drain unverified; retain both dedicated Tokens and reconcile")
     except (subprocess.SubprocessError, OSError, ValueError, TypeError):

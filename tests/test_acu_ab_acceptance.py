@@ -17,6 +17,23 @@ from tests.test_acu_persistence import ROOT, run_plugmem, run_relay
 acceptance = runpy.run_path(str(ROOT / "scripts/acu-ab-acceptance.py"))
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_token_drain_requires_all_zero_counts(tmp_path, pending):
+    caller = acceptance["Caller"]("A", "test-dashboard", "test-key", "alice", token_id=21, user_id=11)
+    counts = dict.fromkeys(("missing_requests", "missing_learning", "learning", "background_window",
+                            "requests", "outbox", "private_learning", "private_outbox", "model_settlement"), 0)
+    counts["private_learning"] = int(pending)
+    gate = tmp_path / "gate.py"
+    gate.write_text("import sys\n"
+                    "assert sys.argv[1:] == ['--user-id', '11', '--token-id', '21']\n"
+                    f"print({json.dumps(json.dumps(counts))})\n")
+    if pending:
+        with pytest.raises(acceptance["AcceptanceError"], match="Token drain"):
+            acceptance["require_token_drain"](gate, caller)
+    else:
+        assert acceptance["require_token_drain"](gate, caller) == counts
+
+
 @pytest.mark.parametrize("ambiguous,blocked", [(False, False), (True, False), (False, True)])
 def test_capped_acceptance_with_chroma_and_console_fixture(tmp_path, ambiguous, blocked):
     callers = [acceptance["Caller"](alias, secrets.token_urlsafe(32), secrets.token_urlsafe(32), f"caller-{index}")
