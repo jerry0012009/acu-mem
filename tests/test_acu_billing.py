@@ -11,6 +11,7 @@ from threading import Barrier, Event
 from uuid import UUID, uuid4
 
 import pytest
+import httpx
 import requests
 from anyio import to_thread
 from fastapi import BackgroundTasks
@@ -225,6 +226,214 @@ def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay
         assert client.post(f"{base}/102/retrieve", headers=second, json=query).json()["variables"] == {}
         assert client.get("/api/v1/graphs/router", headers=headers("two")).status_code == 404
         assert all(call[0] == first["Authorization"] for call in relay)
+
+
+def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch, tmp_path):
+    from plugmem.config import LOCAL_EMBEDDING_MODEL
+
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one","102":"two"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    gate = tmp_path / "enabled"
+    gate.touch()
+    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
+    deps.get_config.cache_clear()
+    original_chat = requests.Session.post
+    local_calls = []
+
+    def legacy_provider(session, url, **kwargs):
+        response = original_chat(session, url, **kwargs)
+        if url.endswith("/chat/completions"):
+            response._content = json_module.dumps({"choices": [{"message": {
+                "content": "### Facts\n**Statement:** Use the canary package manager\n**Tags:** packages\n"
+            }}]}).encode()
+        return response
+
+    async def local_provider(client, url, *, content, headers):
+        assert url == PRIVATE_BASE + "/embeddings"
+        assert headers["Authorization"] == "Bearer " + CALLER_TOKENS["one"]
+        assert UUID(headers["Idempotency-Key"]).version == 4
+        payload = json_module.loads(content)
+        assert payload["model"] == LOCAL_EMBEDDING_MODEL
+        inputs = payload["input"] if isinstance(payload["input"], list) else [payload["input"]]
+        local_calls.extend(inputs)
+        return httpx.Response(200, json={"model": LOCAL_EMBEDDING_MODEL, "data": [
+            {"index": index, "embedding": [1.0] + [0.0] * 383} for index, _ in enumerate(inputs)
+        ]})
+
+    monkeypatch.setattr(requests.Session, "post", legacy_provider)
+    monkeypatch.setattr(httpx.AsyncClient, "post", local_provider)
+    base = "/api/v1/internal/router/users"
+    caller = headers("one") | {"X-API-Key": router_key}
+    other = headers("two") | {"X-API-Key": router_key}
+    lesson = {"mode": "trajectory", "goal": "install packages", "session_id": "canary-session", "steps": [
+        {"observation": "remember the canary package manager", "action": ""},
+        {"observation": "which package manager passed", "action": "used the canary package manager"},
+    ]}
+    query = {"observation": "which package manager should I use?"}
+    persistent = tmp_path / "isolated-chroma"
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(persistent))
+    with TestClient(acu_app) as client:
+        old = client.post(f"{base}/101/memories", headers=caller, json=lesson)
+        assert old.status_code == 200, old.text
+        assert not local_calls
+
+    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
+    deps.reset_singletons()
+    with TestClient(acu_app) as client:
+        assert client.post(f"{base}/101/memories", headers=caller, json=lesson).json() == old.json()
+        assert not local_calls
+        assert client.post(f"{base}/101/retrieve", headers=caller | {"Idempotency-Key": str(uuid4())}, json=query).json()["variables"] == {}
+        new_caller = caller | {"Idempotency-Key": str(uuid4())}
+        learned = client.post(f"{base}/101/memories", headers=new_caller, json=lesson)
+        assert learned.status_code == 200, learned.text
+        assert local_calls and all(text.startswith("passage: ") for text in local_calls)
+        learning_calls = len(local_calls)
+        assert client.post(f"{base}/101/memories", headers=new_caller, json=lesson).json() == learned.json()
+        assert len(local_calls) == learning_calls
+        recalled = client.post(f"{base}/101/retrieve", headers=caller | {"Idempotency-Key": str(uuid4())}, json=query)
+        assert recalled.status_code == 200, recalled.text
+        assert "canary package manager" in recalled.json()["variables"]["semantic_memory"]
+        assert local_calls[learning_calls:] and all(text.startswith("query: ") for text in local_calls[learning_calls:])
+        assert client.post(f"{base}/102/retrieve", headers=other, json=query).json()["variables"] == {}
+        assert client.get("/api/v1/graphs/router", headers=headers("one")).status_code == 404
+
+    monkeypatch.delenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS")
+    deps.reset_singletons()
+    with TestClient(acu_app) as client:
+        before_rollback = len(local_calls)
+        recalled = client.post(f"{base}/101/retrieve", headers=caller | {"Idempotency-Key": str(uuid4())}, json=query)
+        assert recalled.status_code == 200, recalled.text
+        assert "canary package manager" in recalled.json()["variables"]["semantic_memory"]
+        assert len(local_calls) == before_rollback
+
+
+@pytest.mark.parametrize("followup", ["success", "write_failure", "graph_change", "disconnect"])
+def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, monkeypatch, tmp_path, followup):
+    from plugmem.clients.acu import current_acu_request
+    from plugmem.config import LOCAL_EMBEDDING_MODEL
+
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one","102":"two"}')
+    gate = tmp_path / "enabled"
+    gate.touch()
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
+    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
+    deps.reset_singletons()
+
+    original_post = requests.Session.post
+    chat_keys, embedding_keys, settlements = [], [], []
+    overloaded = Event()
+    release = Event()
+
+    def chat_provider(session, url, **kwargs):
+        response = original_post(session, url, **kwargs)
+        chat_keys.append(kwargs["headers"]["Idempotency-Key"])
+        response._content = json_module.dumps({"choices": [{"message": {
+            "content": "### Facts\n**Statement:** Use the canary package manager\n**Tags:** packages\n"
+        }}]}).encode()
+        return response
+
+    async def local_provider(client, url, *, content, headers):
+        payload = json_module.loads(content)
+        assert payload["model"] == LOCAL_EMBEDDING_MODEL
+        inputs = payload["input"] if isinstance(payload["input"], list) else [payload["input"]]
+        key = headers["Idempotency-Key"]
+        assert key not in embedding_keys
+        embedding_keys.append(key)
+        if isinstance(payload["input"], list) and "passage: \n" in inputs and not overloaded.is_set():
+            overloaded.set()
+            assert await to_thread.run_sync(release.wait, 10)
+            if followup == "disconnect":
+                current_acu_request.get().disconnected.set()
+            return httpx.Response(503)
+        settlements.append((key, 0))
+        return httpx.Response(200, json={"model": LOCAL_EMBEDDING_MODEL, "data": [
+            {"index": index, "embedding": [1.0] + [0.0] * 383} for index, _ in enumerate(inputs)
+        ]})
+
+    monkeypatch.setattr(requests.Session, "post", chat_provider)
+    monkeypatch.setattr(httpx.AsyncClient, "post", local_provider)
+    path = "/api/v1/internal/router/users/101"
+    caller = headers("one") | {"X-API-Key": router_key}
+    receipt = path + "/operations/" + caller["Idempotency-Key"]
+    protocol = "acu-mem-learning-retry-v1"
+    lesson = {"mode": "trajectory", "goal": "install packages", "session_id": "incremental-canary", "steps": [
+        {"observation": "", "action": ""},
+        {"observation": "remember the canary package manager", "action": ""},
+        {"observation": "", "action": "used the canary package manager"},
+    ]}
+    with TestClient(acu_app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+        missing = client.get(receipt, headers=caller)
+        assert (missing.status_code, missing.json()) == (404, {"state": "not_found", "protocol": protocol})
+        pending = executor.submit(client.post, path + "/memories", headers=caller, json=lesson)
+        try:
+            assert overloaded.wait(15)
+            assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
+            busy = client.post(path + "/memories", headers=caller | {"Idempotency-Key": str(uuid4())}, json=lesson)
+            assert (busy.status_code, busy.json()["code"]) == (429, "acu_mem_learning_busy")
+            read = client.post(path + "/retrieve", headers=caller | {"Idempotency-Key": str(uuid4())},
+                               json={"observation": "Canary package manager?"})
+            assert read.status_code == 200, read.text
+            assert "Use the canary package manager" not in read.json()["variables"]["semantic_memory"]
+            graph = deps._acu_graph_managers["one"].get_graph("router")
+            assert not any(graph.storage.get_graph_stats("router").values())
+        finally:
+            release.set()
+        assert pending.result(timeout=10).status_code == 503
+        assert not any(graph.storage.get_graph_stats("router").values())
+        if followup == "disconnect":
+            assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
+            count = len(chat_keys), len(embedding_keys)
+            assert client.post(path + "/memories", headers=caller, json=lesson).status_code == 409
+            assert (len(chat_keys), len(embedding_keys)) == count
+            return
+        assert client.get(receipt, headers=caller).json() == {"state": "retryable", "protocol": protocol}
+        wrong = client.get(receipt, headers=caller | {"Authorization": "Bearer " + CALLER_TOKENS["two"]})
+        assert (wrong.status_code, wrong.json()) == (404, {"detail": "ACU operation unavailable"})
+        prior_chat_keys = list(chat_keys)
+        if followup == "write_failure":
+            def fail_write(*args, **kwargs):
+                assert current_acu_request.get().graph_write_started
+                raise ACUInferenceError(503, "synthetic graph persistence failure")
+
+            monkeypatch.setattr(graph, "insert", fail_write)
+        if followup == "graph_change":
+            monkeypatch.setitem(graph.tag2node, "packages", object())
+        learned = client.post(path + "/memories", headers=caller, json=lesson)
+        if followup in ("write_failure", "graph_change"):
+            assert learned.status_code == (503 if followup == "write_failure" else 409), learned.text
+            assert chat_keys == prior_chat_keys
+            count = len(chat_keys), len(embedding_keys)
+            assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
+            assert client.post(path + "/memories", headers=caller, json=lesson).status_code == 409
+            assert (len(chat_keys), len(embedding_keys)) == count
+            assert not any(graph.storage.get_graph_stats("router").values())
+            return
+        assert learned.status_code == 200, learned.text
+        assert chat_keys == prior_chat_keys
+        assert graph.episodic_nodes[0].observation == graph.episodic_nodes[0].action == ""
+        assert client.get(receipt, headers=caller).json() == {"state": "completed"}
+        settled = list(settlements)
+        assert client.post(path + "/memories", headers=caller, json=lesson).json() == learned.json()
+        assert settlements == settled and all(quota == 0 for _, quota in settled)
+        assert len(embedding_keys) == len(settlements) + 1
+        next_caller = caller | {"Idempotency-Key": str(uuid4())}
+        rate_limited = client.post(path + "/memories", headers=next_caller, json=lesson)
+        assert rate_limited.status_code == 429
+        assert 0 < int(rate_limited.headers["Retry-After"]) <= 60
+        next_receipt = client.get(path + "/operations/" + next_caller["Idempotency-Key"], headers=next_caller)
+        assert (next_receipt.status_code, next_receipt.json()) == (404, {"state": "not_found", "protocol": protocol})
+        gate.unlink()
+        assert client.post(path + "/memories", headers=next_caller, json=lesson).status_code == 503
 
 
 def test_router_compact_batches_evidence_and_replays_the_original_receipt(acu_app, relay, monkeypatch, tmp_path):

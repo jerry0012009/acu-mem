@@ -19,7 +19,7 @@ from plugmem.clients.embedding import (
 )
 from plugmem.clients.llm import LLMClient, OpenAICompatibleLLMClient
 from plugmem.clients.llm_router import LLMRouter
-from plugmem.config import ACUConfig, PlugMemConfig
+from plugmem.config import ACUConfig, LOCAL_EMBEDDING_MODEL, PlugMemConfig
 from plugmem.graph_manager import GraphManager
 from plugmem.storage.chroma import ChromaStorage
 
@@ -45,6 +45,8 @@ def get_config() -> PlugMemConfig:
             os.getenv("PLUGMEM_ACU_STATE_PATH", ""),
             os.getenv("PLUGMEM_ROUTER_KEY", ""),
             Path(accounts).read_text() if (accounts := os.getenv("PLUGMEM_ROUTER_ACCOUNTS_FILE")) else "{}",
+            os.getenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", ""),
+            os.getenv("PLUGMEM_LOCAL_EMBEDDING_GATE", ""),
         )
     return PlugMemConfig(
         llm_base_url=os.getenv("LLM_BASE_URL", ""),
@@ -108,7 +110,7 @@ _OPENAI_EMBED_URL = "https://api.openai.com/v1/embeddings"
 _OPENAI_DEFAULT_MODEL = "text-embedding-3-small"
 
 
-def get_embedder(config: PlugMemConfig | None = None) -> EmbeddingClient:
+def get_embedder(config: PlugMemConfig | None = None, *, local_embedding: bool = False) -> EmbeddingClient:
     """Resolve the embedder via a three-tier cascade.
 
     1. ``EMBEDDING_BASE_URL`` set → ``HTTPEmbeddingClient`` against that URL,
@@ -122,7 +124,8 @@ def get_embedder(config: PlugMemConfig | None = None) -> EmbeddingClient:
     global _embedding_client
     cfg = config or get_config()
     if cfg.acu:
-        return ACUEmbeddingClient(ACURelay(cfg.acu), cfg.acu.embedding_model, cfg.embedding_max_text_len)
+        model = LOCAL_EMBEDDING_MODEL if local_embedding else cfg.acu.embedding_model
+        return ACUEmbeddingClient(ACURelay(cfg.acu), model, cfg.embedding_max_text_len)
     if _embedding_client is not None:
         return _embedding_client
 
@@ -187,8 +190,8 @@ def get_chroma_client(config: PlugMemConfig):
     return chromadb.PersistentClient(path=config.chroma_path)
 
 
-def _build_graph_manager(config: PlugMemConfig, collection_prefix: str = "") -> GraphManager:
-    embedder = get_embedder(config)
+def _build_graph_manager(config: PlugMemConfig, collection_prefix: str = "", *, local_embedding: bool = False) -> GraphManager:
+    embedder = get_embedder(config, local_embedding=local_embedding)
     storage = ChromaStorage(
         client=get_chroma_client(config),
         embedding_function=PlugMemEmbeddingFunction(embedder),
@@ -202,9 +205,11 @@ def get_graph_manager(config: PlugMemConfig | None = None) -> GraphManager:
     cfg = config or get_config()
     if cfg.acu:
         tenant = require_acu_request().tenant
+        local_embedding = tenant in cfg.acu.local_embedding_tenants
         with _manager_lock:
             if tenant not in _acu_graph_managers:
-                _acu_graph_managers[tenant] = _build_graph_manager(cfg, collection_prefix=f"acu-{tenant}_")
+                prefix = f"acu-e5u8-761b726d-{tenant}_" if local_embedding else f"acu-{tenant}_"
+                _acu_graph_managers[tenant] = _build_graph_manager(cfg, collection_prefix=prefix, local_embedding=local_embedding)
             return _acu_graph_managers[tenant]
     if _graph_manager is None:
         _graph_manager = _build_graph_manager(cfg)

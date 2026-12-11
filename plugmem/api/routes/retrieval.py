@@ -36,32 +36,37 @@ def _write_audit(
     observation_embedding: list[float] | None = None,
 ) -> None:
     """Write recall audit and surface ACU inference failures."""
+    request = current_acu_request.get()
+    acquired = api_lock.acquire(blocking=not (request and request.embedding_role == "query"))
+    if not acquired:
+        return
     try:
-        with api_lock:
-            graph.storage.add_recall(
-                graph.graph_id,
-                endpoint=endpoint,
-                ts=_now_iso(),
-                graph_time=graph.semantic_time,
-                session_id=getattr(body, "session_id", None),
-                observation=body.observation or "",
-                goal=body.goal or "",
-                subgoal=body.subgoal or "",
-                state=body.state or "",
-                task_type=body.task_type or "",
-                mode=mode,
-                next_subgoal=audit.get("next_subgoal", ""),
-                query_tags=audit.get("query_tags", []),
-                selected_semantic_ids=audit.get("selected_semantic_ids", []),
-                selected_procedural_ids=audit.get("selected_procedural_ids", []),
-                n_messages=n_messages,
-                embedding=observation_embedding,
-            )
+        graph.storage.add_recall(
+            graph.graph_id,
+            endpoint=endpoint,
+            ts=_now_iso(),
+            graph_time=graph.semantic_time,
+            session_id=getattr(body, "session_id", None),
+            observation=body.observation or "",
+            goal=body.goal or "",
+            subgoal=body.subgoal or "",
+            state=body.state or "",
+            task_type=body.task_type or "",
+            mode=mode,
+            next_subgoal=audit.get("next_subgoal", ""),
+            query_tags=audit.get("query_tags", []),
+            selected_semantic_ids=audit.get("selected_semantic_ids", []),
+            selected_procedural_ids=audit.get("selected_procedural_ids", []),
+            n_messages=n_messages,
+            embedding=observation_embedding,
+        )
     except ACUInferenceError:
         raise
     except Exception:
         # Don't let an audit-log failure break a working recall.
         pass
+    finally:
+        api_lock.release()
 
 
 def _audit_from_trace(result: Dict[str, Any]) -> Dict[str, Any]:

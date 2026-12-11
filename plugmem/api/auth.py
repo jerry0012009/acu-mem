@@ -5,8 +5,11 @@ import json
 import re
 from hashlib import sha256
 from hmac import compare_digest
+from math import ceil
+from pathlib import Path
+from time import monotonic, time
 
-from anyio import to_thread
+from anyio import CapacityLimiter, Event, WouldBlock, create_task_group, to_thread
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
@@ -25,6 +28,8 @@ _router_path = re.compile(r"/api/v1/internal/router/users/([1-9][0-9]{0,17})/(re
 _router_operation_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]{{0,17}})/operations/({_uuid4})")
 _router_health = "/api/v1/internal/router/health"
 _max_operation_bytes = 16 * 1024 * 1024
+_learning_retry_protocol = "acu-mem-learning-retry-v1"
+_pilot_learning_interval_seconds = 60
 
 
 def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
@@ -40,6 +45,9 @@ def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
 class ACURequestMiddleware:
     def __init__(self, app):
         self.app = app
+        self.local_recalls = CapacityLimiter(4)
+        self.local_writes = CapacityLimiter(1)
+        self.next_learning = 0.0
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith("/api/v1/"):
@@ -95,6 +103,10 @@ class ACURequestMiddleware:
         if compare_digest(config.service_key.removeprefix("sk-"), caller[3:]):
             await JSONResponse({"detail": "A distinct caller ACU Token is required"}, status_code=401)(scope, receive, send)
             return
+        local_embedding = tenant in config.local_embedding_tenants
+        if local_embedding and not (router_path or router_operation or _receipt_path.fullmatch(scope["path"])):
+            await JSONResponse({"detail": "Local embedding pilot uses Router lifecycle routes"}, status_code=404)(scope, receive, send)
+            return
         request = ACURequest(tenant=tenant, bearer=caller, router_lifecycle=router_path is not None)
         marker = current_acu_request.set(request)
         sanitized_scope = {**scope, "headers": [
@@ -117,19 +129,37 @@ class ACURequestMiddleware:
                 operation_status = await to_thread.run_sync(
                     ledger.operation_status, (tenant, router_operation[2]), caller_mac,
                 )
-                if operation_status is None:
+                if operation_status is None and local_embedding:
+                    response = JSONResponse({"state": "not_found", "protocol": _learning_retry_protocol}, status_code=404)
+                elif operation_status in (None, "unavailable"):
                     response = JSONResponse({"detail": "ACU operation unavailable"}, status_code=404)
+                elif operation_status == "retryable" and local_embedding:
+                    response = JSONResponse({"state": "retryable", "protocol": _learning_retry_protocol})
                 else:
-                    response = JSONResponse({"state": operation_status})
+                    response = JSONResponse({"state": "completed" if operation_status == "completed" else "reserved"})
                 await response(sanitized_scope, receive, send_without_credentials)
                 return
             if router_path and scope["method"] == "POST":
-                # Bind the ledger to the account-specific internal route before
-                # forwarding to the regular ACU graph handlers.
-                await self.run_operation(
-                    sanitized_scope, receive, send_without_credentials, config, request, headers,
-                    graph_path=f"/api/v1/graphs/router/{router_path[2]}",
-                )
+                graph_path = f"/api/v1/graphs/router/{router_path[2]}"
+                if not local_embedding:
+                    await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
+                    return
+                request.embedding_role = "query" if router_path[2] == "retrieve" else "passage"
+                if request.embedding_role == "query":
+                    request.embedding_deadline = monotonic() + 3.5
+                limiter = self.local_recalls if request.embedding_role == "query" else self.local_writes
+                try:
+                    limiter.acquire_nowait()
+                except WouldBlock:
+                    detail = {"detail": "Local embedding lifecycle is busy"}
+                    if request.embedding_role == "passage":
+                        detail["code"] = "acu_mem_learning_busy"
+                    await JSONResponse(detail, status_code=429)(sanitized_scope, receive, send_without_credentials)
+                    return
+                try:
+                    await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
+                finally:
+                    limiter.release()
                 return
             receipt = _receipt_path.fullmatch(scope["path"]) if scope["method"] == "GET" else None
             if receipt:
@@ -180,7 +210,25 @@ class ACURequestMiddleware:
         operation = (request.tenant, ids[0])
         request_hash = sha256(b"POST\n" + scope["path"].encode("utf-8") + b"\n" + raw).digest()
         caller_mac = ledger.caller_mac(config.service_key, request.tenant, bearer)
-        state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash)
+        pilot_learning = request.embedding_role == "passage"
+        if request.embedding_role:
+            existing = await to_thread.run_sync(ledger.operation_status, operation, caller_mac)
+            if existing != "completed":
+                try:
+                    age = time() - Path(config.local_embedding_gate).stat().st_mtime
+                except OSError:
+                    age = -1
+                if not 0 <= age < 86400:
+                    await JSONResponse({"detail": "Local embedding trial is closed"}, status_code=503)(scope, receive, send)
+                    return
+                now = monotonic()
+                if pilot_learning and existing is None:
+                    if now < self.next_learning:
+                        await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
+                                           status_code=429, headers={"Retry-After": str(ceil(self.next_learning - now))})(scope, receive, send)
+                        return
+                    self.next_learning = now + _pilot_learning_interval_seconds
+        state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash, pilot_learning)
         if state == "conflict":
             await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)
             return
@@ -200,6 +248,9 @@ class ACURequestMiddleware:
         async def receive_body():
             nonlocal delivered
             if delivered:
+                if request.embedding_role:
+                    await request.disconnected.wait()
+                    return {"type": "http.disconnect"}
                 return await receive()
             delivered = True
             return {"type": "http.request", "body": raw, "more_body": False}
@@ -211,6 +262,11 @@ class ACURequestMiddleware:
                 if message["status"] == 200:
                     response_start = message
                     return
+                if pilot_learning:
+                    if request.retryable_step is not None and not request.graph_write_started and not request.disconnected.is_set():
+                        await to_thread.run_sync(ledger.mark_pilot_retry, operation, request.retryable_step)
+                    else:
+                        await to_thread.run_sync(ledger.clear_pilot_checkpoints, operation)
             if message["type"] == "http.response.body" and response_start is not None:
                 result = message.get("body", b"")
                 if message.get("more_body") or _json_contains_secret(result, bearer, config.service_key):
@@ -223,7 +279,23 @@ class ACURequestMiddleware:
 
         if graph_path:
             scope = {**scope, "path": graph_path, "raw_path": graph_path.encode("ascii")}
-        await self.app(scope, receive_body, checkpoint_response)
+        if not request.embedding_role:
+            await self.app(scope, receive_body, checkpoint_response)
+            return
+
+        async def watch_disconnect():
+            while (await receive())["type"] != "http.disconnect":
+                continue
+            request.disconnected.set()
+
+        async with create_task_group() as group:
+            group.start_soon(watch_disconnect)
+            try:
+                await self.app(scope, receive_body, checkpoint_response)
+            finally:
+                if pilot_learning and request.disconnected.is_set():
+                    await to_thread.run_sync(ledger.clear_pilot_checkpoints, operation)
+                group.cancel_scope.cancel()
 
 
 async def require_api_key(
