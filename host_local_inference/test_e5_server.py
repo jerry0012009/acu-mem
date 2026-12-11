@@ -17,9 +17,7 @@ class PressureAdmissionTest(unittest.TestCase):
             (root / "meminfo").write_text("MemAvailable:   10000000 kB\n")
             for resource in ("io", "memory"):
                 (root / "pressure" / resource).write_text("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
-            gate = root / "enabled"
-            gate.touch()
-            scheduler = Scheduler(self, gate)
+            scheduler = Scheduler(self)
             app = create_app(scheduler)
             proc_open = Path.open
 

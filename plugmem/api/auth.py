@@ -6,8 +6,7 @@ import re
 from hashlib import sha256
 from hmac import compare_digest
 from math import ceil
-from pathlib import Path
-from time import monotonic, time
+from time import monotonic
 
 from anyio import CapacityLimiter, Event, WouldBlock, create_task_group, to_thread
 from fastapi import Depends, HTTPException, Security, status
@@ -323,23 +322,15 @@ class ACURequestMiddleware:
             })
         caller_mac = (ledger.idle_mac if idle_scope else ledger.caller_mac)(config.service_key, request.tenant, bearer)
         pilot_learning = request.embedding_role == "passage" and not idle_scope
-        if request.embedding_role:
+        if pilot_learning:
             existing = await to_thread.run_sync(ledger.operation_status, operation, caller_mac)
-            if existing != "completed":
-                try:
-                    age = time() - Path(config.local_embedding_gate).stat().st_mtime
-                except OSError:
-                    age = -1
-                if not 0 <= age < 86400:
-                    await JSONResponse({"detail": "Local embedding trial is closed"}, status_code=503)(scope, receive, send)
-                    return
+            if existing is None:
                 now = monotonic()
-                if pilot_learning and existing is None:
-                    if now < self.next_learning:
-                        await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
-                                           status_code=429, headers={"Retry-After": str(ceil(self.next_learning - now))})(scope, receive, send)
-                        return
-                    self.next_learning = now + _pilot_learning_interval_seconds
+                if now < self.next_learning:
+                    await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
+                                       status_code=429, headers={"Retry-After": str(ceil(self.next_learning - now))})(scope, receive, send)
+                    return
+                self.next_learning = now + _pilot_learning_interval_seconds
         state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash, pilot_learning)
         if state == "conflict":
             await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)

@@ -237,9 +237,6 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
     accounts.write_text('{"101":"one","102":"two"}')
     monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
-    gate = tmp_path / "enabled"
-    gate.touch()
-    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
     deps.get_config.cache_clear()
     original_chat = requests.Session.post
     local_calls = []
@@ -320,12 +317,9 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
     router_key = "synthetic-router-lifecycle-key-fixture"
     accounts = tmp_path / "accounts.json"
     accounts.write_text('{"101":"one","102":"two"}')
-    gate = tmp_path / "enabled"
-    gate.touch()
     monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
     monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
-    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
     monkeypatch.setenv("CHROMA_MODE", "persistent")
     monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
     deps.reset_singletons()
@@ -433,8 +427,6 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         assert 0 < int(rate_limited.headers["Retry-After"]) <= 60
         next_receipt = client.get(path + "/operations/" + next_caller["Idempotency-Key"], headers=next_caller)
         assert (next_receipt.status_code, next_receipt.json()) == (404, {"state": "not_found", "protocol": protocol})
-        gate.unlink()
-        assert client.post(path + "/memories", headers=next_caller, json=lesson).status_code == 503
 
 
 def test_router_compact_batches_evidence_and_replays_the_original_receipt(acu_app, relay, monkeypatch, tmp_path):
@@ -783,10 +775,7 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
     monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
     if local:
-        gate = tmp_path / "enabled"
-        gate.touch()
         monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
-        monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
     deps.reset_singletons()
     operation = "00000000-0000-4000-8000-000000000001"
     grant = "ig1." + "fixture-grant-" * 4
