@@ -1,11 +1,65 @@
+import asyncio
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
 
 from e5_server import MODEL, Scheduler, create_app
+
+
+class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_adjacent_learning_can_use_passage_after_twelve_texts(self):
+        with patch("e5_server.time.monotonic", return_value=100), patch("e5_server.under_pressure", return_value=False):
+            scheduler = Scheduler(None)
+            for batch_size in (8, 4):
+                job = scheduler.add("passage", ["first synthetic operation"] * batch_size, 12)
+                scheduler.queues["passage"].popleft()
+                scheduler.finish(job, 200)
+        with patch("e5_server.time.monotonic", return_value=105), patch("e5_server.under_pressure", return_value=False):
+            self.assertFalse(scheduler.active)
+            job = scheduler.add("passage", ["second synthetic operation"], 12)
+            self.assertEqual(job.deadline, 117)
+            self.assertEqual(list(scheduler.queues["passage"]), [job])
+
+    async def test_passage_queue_bound_and_query_quota_still_apply(self):
+        with patch("e5_server.time.monotonic", return_value=100), patch("e5_server.under_pressure", return_value=False):
+            scheduler = Scheduler(None)
+            for _ in range(2):
+                scheduler.add("passage", ["synthetic passage"], 12)
+            with self.assertRaises(HTTPException) as full:
+                scheduler.add("passage", ["synthetic passage"], 12)
+            self.assertEqual(full.exception.status_code, 429)
+            self.assertEqual(scheduler.counts["queue_rejected"], 1)
+            scheduler.add("query", ["synthetic query"] * 2, 1.6)
+            with self.assertRaises(HTTPException) as limited:
+                scheduler.add("query", ["synthetic query"], 1.6)
+            self.assertEqual(limited.exception.status_code, 429)
+            self.assertEqual(scheduler.counts["query_rate_limited"], 1)
+
+    async def test_query_priority_and_passage_deadline_still_apply(self):
+        order = []
+
+        class FixtureModel:
+            def encode(self, text, role, options, cancelled):
+                order.append(text)
+                return [1.0] + [0.0] * 383, 3
+
+        with patch("e5_server.under_pressure", return_value=False):
+            scheduler = Scheduler(FixtureModel())
+            expired = scheduler.add("passage", ["expired fixture"], 0)
+            passage = scheduler.add("passage", ["passage fixture"], 12)
+            query = scheduler.add("query", ["query fixture"], 1.6)
+            worker = asyncio.create_task(scheduler.work())
+            try:
+                results = await asyncio.wait_for(asyncio.gather(expired.result, passage.result, query.result), 3)
+                self.assertEqual([status for status, _ in results], [504, 200, 200])
+                self.assertEqual(order, ["query fixture", "passage fixture"])
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
 
 class PressureAdmissionTest(unittest.TestCase):

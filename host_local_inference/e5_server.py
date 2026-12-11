@@ -88,7 +88,7 @@ class Scheduler:
         self.queues = {"query": deque(), "passage": deque()}
         self.counts = Counter()
         self.cooldown = 0.0
-        self.buckets = {"query": (2.0, time.monotonic()), "passage": (12.0, time.monotonic())}
+        self.query_bucket = (2.0, time.monotonic())
 
     def status(self):
         now = time.monotonic()
@@ -111,14 +111,14 @@ class Scheduler:
         if sum(job.role == role for job in self.active) >= capacity:
             self.counts["queue_rejected"] += 1
             raise HTTPException(429)
-        limit, seconds = (2, 8) if role == "query" else (12, 10)
         now = time.monotonic()
-        available, updated = self.buckets[role]
-        available = min(limit, available + (now - updated) / seconds)
-        if available < len(texts):
-            self.counts[role + "_rate_limited"] += 1
-            raise HTTPException(429)
-        self.buckets[role] = (available - len(texts), now)
+        if role == "query":
+            available, updated = self.query_bucket
+            available = min(2, available + (now - updated) / 8)
+            if available < len(texts):
+                self.counts["query_rate_limited"] += 1
+                raise HTTPException(429)
+            self.query_bucket = (available - len(texts), now)
         job = Job(role, texts, now + budget, asyncio.get_running_loop().create_future())
         self.active.add(job)
         self.queues[role].append(job)
