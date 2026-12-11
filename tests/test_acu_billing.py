@@ -311,7 +311,9 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
         assert len(local_calls) == before_rollback
 
 
-def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, monkeypatch, tmp_path):
+@pytest.mark.parametrize("followup", ["success", "write_failure", "graph_change", "disconnect"])
+def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, monkeypatch, tmp_path, followup):
+    from plugmem.clients.acu import current_acu_request
     from plugmem.config import LOCAL_EMBEDDING_MODEL
 
     router_key = "synthetic-router-lifecycle-key-fixture"
@@ -323,6 +325,8 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
     monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
     monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
     deps.reset_singletons()
 
     original_post = requests.Session.post
@@ -347,7 +351,9 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         embedding_keys.append(key)
         if isinstance(payload["input"], list) and "passage: \n" in inputs and not overloaded.is_set():
             overloaded.set()
-            assert await to_thread.run_sync(release.wait, 5)
+            assert await to_thread.run_sync(release.wait, 10)
+            if followup == "disconnect":
+                current_acu_request.get().disconnected.set()
             return httpx.Response(503)
         settlements.append((key, 0))
         return httpx.Response(200, json={"model": LOCAL_EMBEDDING_MODEL, "data": [
@@ -370,7 +376,7 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         assert (missing.status_code, missing.json()) == (404, {"state": "not_found", "protocol": protocol})
         pending = executor.submit(client.post, path + "/memories", headers=caller, json=lesson)
         try:
-            assert overloaded.wait(5)
+            assert overloaded.wait(15)
             assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
             busy = client.post(path + "/memories", headers=caller | {"Idempotency-Key": str(uuid4())}, json=lesson)
             assert (busy.status_code, busy.json()["code"]) == (429, "acu_mem_learning_busy")
@@ -382,13 +388,36 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
             assert not any(graph.storage.get_graph_stats("router").values())
         finally:
             release.set()
-        assert pending.result(timeout=5).status_code == 503
+        assert pending.result(timeout=10).status_code == 503
         assert not any(graph.storage.get_graph_stats("router").values())
+        if followup == "disconnect":
+            assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
+            count = len(chat_keys), len(embedding_keys)
+            assert client.post(path + "/memories", headers=caller, json=lesson).status_code == 409
+            assert (len(chat_keys), len(embedding_keys)) == count
+            return
         assert client.get(receipt, headers=caller).json() == {"state": "retryable", "protocol": protocol}
         wrong = client.get(receipt, headers=caller | {"Authorization": "Bearer " + CALLER_TOKENS["two"]})
         assert (wrong.status_code, wrong.json()) == (404, {"detail": "ACU operation unavailable"})
         prior_chat_keys = list(chat_keys)
+        if followup == "write_failure":
+            def fail_write(*args, **kwargs):
+                assert current_acu_request.get().graph_write_started
+                raise ACUInferenceError(503, "synthetic graph persistence failure")
+
+            monkeypatch.setattr(graph, "insert", fail_write)
+        if followup == "graph_change":
+            monkeypatch.setitem(graph.tag2node, "packages", object())
         learned = client.post(path + "/memories", headers=caller, json=lesson)
+        if followup in ("write_failure", "graph_change"):
+            assert learned.status_code == (503 if followup == "write_failure" else 409), learned.text
+            assert chat_keys == prior_chat_keys
+            count = len(chat_keys), len(embedding_keys)
+            assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
+            assert client.post(path + "/memories", headers=caller, json=lesson).status_code == 409
+            assert (len(chat_keys), len(embedding_keys)) == count
+            assert not any(graph.storage.get_graph_stats("router").values())
+            return
         assert learned.status_code == 200, learned.text
         assert chat_keys == prior_chat_keys
         assert graph.episodic_nodes[0].observation == graph.episodic_nodes[0].action == ""
@@ -400,7 +429,7 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         next_caller = caller | {"Idempotency-Key": str(uuid4())}
         rate_limited = client.post(path + "/memories", headers=next_caller, json=lesson)
         assert rate_limited.status_code == 429
-        assert 0 < int(rate_limited.headers["Retry-After"]) <= 120
+        assert 0 < int(rate_limited.headers["Retry-After"]) <= 60
         next_receipt = client.get(path + "/operations/" + next_caller["Idempotency-Key"], headers=next_caller)
         assert (next_receipt.status_code, next_receipt.json()) == (404, {"state": "not_found", "protocol": protocol})
         gate.unlink()

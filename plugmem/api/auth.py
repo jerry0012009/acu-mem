@@ -29,6 +29,7 @@ _router_operation_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]
 _router_health = "/api/v1/internal/router/health"
 _max_operation_bytes = 16 * 1024 * 1024
 _learning_retry_protocol = "acu-mem-learning-retry-v1"
+_pilot_learning_interval_seconds = 60
 
 
 def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
@@ -226,7 +227,7 @@ class ACURequestMiddleware:
                         await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
                                            status_code=429, headers={"Retry-After": str(ceil(self.next_learning - now))})(scope, receive, send)
                         return
-                    self.next_learning = now + 120
+                    self.next_learning = now + _pilot_learning_interval_seconds
         state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash, pilot_learning)
         if state == "conflict":
             await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)
@@ -261,8 +262,11 @@ class ACURequestMiddleware:
                 if message["status"] == 200:
                     response_start = message
                     return
-                if pilot_learning and request.retryable_step is not None and not request.graph_write_started:
-                    await to_thread.run_sync(ledger.mark_pilot_retry, operation, request.retryable_step)
+                if pilot_learning:
+                    if request.retryable_step is not None and not request.graph_write_started and not request.disconnected.is_set():
+                        await to_thread.run_sync(ledger.mark_pilot_retry, operation, request.retryable_step)
+                    else:
+                        await to_thread.run_sync(ledger.clear_pilot_checkpoints, operation)
             if message["type"] == "http.response.body" and response_start is not None:
                 result = message.get("body", b"")
                 if message.get("more_body") or _json_contains_secret(result, bearer, config.service_key):
@@ -286,8 +290,12 @@ class ACURequestMiddleware:
 
         async with create_task_group() as group:
             group.start_soon(watch_disconnect)
-            await self.app(scope, receive_body, checkpoint_response)
-            group.cancel_scope.cancel()
+            try:
+                await self.app(scope, receive_body, checkpoint_response)
+            finally:
+                if pilot_learning and request.disconnected.is_set():
+                    await to_thread.run_sync(ledger.clear_pilot_checkpoints, operation)
+                group.cancel_scope.cancel()
 
 
 async def require_api_key(

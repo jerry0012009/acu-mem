@@ -149,6 +149,8 @@ class ACURelay:
         scope = (request.tenant, request.operation_id)
         pilot_learning = request.embedding_role == "passage"
         if pilot_learning:
+            if request.disconnected.is_set():
+                raise ACUInferenceError(502, "Local learning caller disconnected")
             if request.graph_write_started:
                 raise ACUInferenceError(502, "Local learning cannot start inference after graph writes")
             if request.step > 256:
@@ -180,6 +182,8 @@ class ACURelay:
         try:
             with requests.Session() as session:
                 session.trust_env = False
+                if pilot_learning and request.disconnected.is_set():
+                    raise ACUInferenceError(502, "Local learning caller disconnected")
                 response = session.post(
                     url, data=wire_payload, headers=headers,
                     allow_redirects=False, timeout=timeout,

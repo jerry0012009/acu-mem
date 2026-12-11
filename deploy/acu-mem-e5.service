@@ -1,0 +1,39 @@
+[Unit]
+Description=ACU memory local E5 Embedding
+After=systemd-tmpfiles-setup.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=acu-mem-e5
+Group=acu-mem-e5
+UMask=0077
+ExecStart=/opt/acu-mem-e5/current/venv/bin/python -I /opt/acu-mem-e5/current/e5_server.py --model-dir /opt/acu-mem-e5/current/model --gate /run/acu-mem-e5-control/enabled --socket /run/acu-mem-e5/embedding.sock
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=8s
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false RAYON_NUM_THREADS=1
+CPUQuota=100%
+CPUWeight=10
+Nice=15
+MemoryHigh=850M
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=32
+LimitNOFILE=128
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ReadWritePaths=/run/acu-mem-e5
+ReadOnlyPaths=/run/acu-mem-e5-control
+
+[Install]
+WantedBy=multi-user.target
