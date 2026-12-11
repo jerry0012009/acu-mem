@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json as json_module
 import re
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from contextvars import copy_context
@@ -384,7 +385,7 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
                                json={"observation": "Canary package manager?"})
             assert read.status_code == 200, read.text
             assert "Use the canary package manager" not in read.json()["variables"]["semantic_memory"]
-            graph = deps._acu_graph_managers["one"].get_graph("router")
+            graph = deps._acu_graph_managers[("one", True)].get_graph("router")
             assert not any(graph.storage.get_graph_stats("router").values())
         finally:
             release.set()
@@ -770,6 +771,105 @@ def test_missing_credentials_and_deferred_work_fail_closed(acu_app, relay):
     with pytest.raises(ACUInferenceError, match="active caller"):
         deps.get_embedder().embed("deferred")
     assert not relay
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay, monkeypatch, tmp_path, local):
+    from plugmem.config import LOCAL_EMBEDDING_MODEL
+
+    accounts = tmp_path / "router-accounts.json"
+    accounts.write_text('{"101":"one","102":"two"}')
+    router_key = "synthetic-private-router-key-fixture"
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    if local:
+        gate = tmp_path / "enabled"
+        gate.touch()
+        monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
+        monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_GATE", str(gate))
+    deps.reset_singletons()
+    operation = "00000000-0000-4000-8000-000000000001"
+    grant = "ig1." + "fixture-grant-" * 4
+    base = "/api/v1/internal/router/users/101"
+    route = f"{base}/idle/memories"
+    receipt = f"{base}/idle/operations/{operation}"
+    raw = json_module.dumps({"mode": "trajectory", "goal": "Synthetic isolated increment", "steps": [
+        {"observation": "Fixture started", "action": ""},
+        {"observation": "Fixture done", "action": "Apply fixture correction"},
+    ]}).encode()
+    scope = {"user_id": "101", "graph_id": "router", "operation_id": operation, "payload_sha256": sha256(raw).hexdigest()}
+    auth = {"X-API-Key": router_key, "X-ACU-Mem-Idle-Grant": grant, "Idempotency-Key": operation,
+            "Content-Type": "application/json"}
+    calls = []
+    revoked = False
+
+    def check_step(headers):
+        assert headers["X-ACU-Mem-Idle-Grant"] == grant and "Authorization" not in headers
+        assert headers["X-ACU-Mem-Operation-ID"] == operation
+        assert headers["X-ACU-Mem-Step"] == str(len(calls) + 1)
+        calls.append(headers["Idempotency-Key"])
+
+    async def local_provider(client, url, *, content, headers):
+        assert local and url == PRIVATE_BASE + "/embeddings"
+        check_step(headers)
+        payload = json_module.loads(content)
+        assert payload["model"] == LOCAL_EMBEDDING_MODEL
+        inputs = payload["input"] if isinstance(payload["input"], list) else [payload["input"]]
+        assert all(text.startswith("passage: ") for text in inputs)
+        return httpx.Response(200, json={"model": LOCAL_EMBEDDING_MODEL, "data": [
+            {"index": index, "embedding": [1.0] + [0.0] * 383} for index, _ in enumerate(inputs)
+        ]})
+
+    def post(session, url, *, headers, allow_redirects, timeout, json=None, data=None):
+        response = requests.Response()
+        assert not session.trust_env and not allow_redirects
+        assert headers["X-ACU-Mem-Service-Key"] == SERVICE_KEY
+        if url.endswith("/idle-grants/validate"):
+            assert "Authorization" not in headers
+            assert "X-ACU-Mem-Step" not in headers
+            response.status_code = 204 if not revoked and json == scope and headers["X-ACU-Mem-Idle-Grant"] == grant else 403
+        elif url.endswith("/idle-grants"):
+            assert headers["Authorization"] == f"Bearer {CALLER_TOKENS['one']}"
+            assert json == scope | {"token_id": "201", "request_id": "fixture-original", "not_before": 21600}
+            response.status_code = 200
+            response._content = json_module.dumps({"grant": grant}).encode()
+        else:
+            check_step(headers)
+            request = json_module.loads(data)
+            if url.endswith("/embeddings"):
+                assert not local
+                inputs = request["input"] if isinstance(request["input"], list) else [request["input"]]
+                result = {"data": [{"index": index, "embedding": [1.0, 0.0]} for index in range(len(inputs))]}
+            else:
+                assert url.endswith("/chat/completions")
+                result = {"choices": [{"message": {"content": "[]"}}]}
+            response.status_code = 200
+            response._content = json_module.dumps(result).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "post", local_provider)
+    with TestClient(acu_app) as client:
+        original = {"X-API-Key": router_key, "Authorization": f"Bearer {CALLER_TOKENS['one']}"}
+        mint = scope | {"token_id": "201", "request_id": "fixture-original", "not_before": 21600}
+        assert client.post(f"{base}/idle/grants", headers=original, json=mint).json() == {"grant": grant}
+        assert client.post(route, headers=auth | original, content=raw).status_code == 401
+        assert client.post(route, headers=auth, content=raw + b" ").status_code == 403
+        assert client.post(route.replace("/101/", "/102/"), headers=auth, content=raw).status_code == 403
+        assert client.get(receipt, headers=auth).status_code == 404
+        assert not calls
+        accepted = client.post(route, headers=auth, content=raw)
+        assert accepted.status_code == 200, accepted.text
+        assert calls[:2] == ["8a71d52b-12f6-4673-9809-8cadb6def60d", "9ef544ea-5aad-44a2-b58d-33c251e425b7"]
+        assert client.get(receipt, headers=auth).json() == {"state": "completed"}
+        assert client.get(receipt, headers=auth | {"X-ACU-Mem-Idle-Grant": grant + "wrong"}).status_code == 404
+        assert client.get(receipt, headers=original).status_code == 401
+        recorded = calls.copy()
+        assert client.post(route, headers=auth, content=raw).json() == accepted.json()
+        revoked = True
+        assert client.post(route, headers=auth, content=raw).status_code == 403
+        assert client.get(receipt, headers=auth).json() == {"state": "completed"}
+        assert calls == recorded
 
 
 @pytest.mark.parametrize("failure", ["timeout", "redirect", "bad_response", "credential_echo", "denied"])

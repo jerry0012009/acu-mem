@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from hashlib import sha256
 from hmac import compare_digest, digest
 from time import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
 _PILOT_CHECKPOINT_SECONDS = 300
@@ -84,6 +84,10 @@ class ACULedger:
     @staticmethod
     def caller_mac(service_key: str, tenant: str, bearer: str) -> bytes:
         return digest(service_key.encode("ascii"), f"plugmem-caller-v1\n{tenant}\n{bearer}".encode("ascii"), "sha256")
+
+    @staticmethod
+    def idle_mac(service_key: str, tenant: str, grant: str) -> bytes:
+        return digest(service_key.encode("ascii"), f"plugmem-idle-v1\n{tenant}\n{grant}".encode("ascii"), "sha256")
 
     def begin(
         self, scope: tuple[str, str], caller_mac: bytes, request_hash: bytes, pilot_learning: bool = False,
@@ -181,8 +185,12 @@ class ACULedger:
         for table in ("pilot_steps", "pilot_retries", "pilot_windows"):
             db.execute(f"DELETE FROM {table} WHERE tenant=? AND operation_id=?", scope)
 
-    def reserve_step(self, scope: tuple[str, str], step: int, endpoint: str, payload: bytes) -> str:
-        call_key = str(uuid4())
+    def reserve_step(self, scope: tuple[str, str], step: int, endpoint: str, payload: bytes, *, idle=False) -> str:
+        if idle:
+            seed = f"acu-mem-idle-step-v1:{scope[1]}:{step}".encode("ascii")
+            call_key = str(UUID(bytes=sha256(seed).digest()[:16], version=4))
+        else:
+            call_key = str(uuid4())
         with self.connect() as db:
             db.execute(
                 "INSERT INTO model_steps (tenant,operation_id,step,call_key,endpoint,request_hash) VALUES (?,?,?,?,?,?)",
