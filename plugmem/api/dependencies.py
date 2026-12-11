@@ -224,24 +224,30 @@ def get_graph_manager(config: PlugMemConfig | None = None) -> GraphManager:
     return _graph_manager
 
 
-def get_e5_history_graph() -> GraphManager:
+def preload_e5_history() -> None:
     config = get_config()
+    if not config.acu or not config.e5_history_path:
+        return
+    path = Path(config.e5_history_path)
+    if not (path / "chroma.sqlite3").is_file():
+        raise RuntimeError("Historical E5 database unavailable")
+    if path.resolve() == Path(config.chroma_path).resolve():
+        raise RuntimeError("Historical E5 database must be separate from live Chroma")
+    client = chromadb.PersistentClient(path=str(path), settings=chromadb.Settings(anonymized_telemetry=False))
+    for tenant in sorted(config.acu.local_embedding_tenants):
+        storage = ChromaStorage(client=client, collection_prefix=f"acu-{tenant}_")
+        manager = GraphManager(storage, ArchiveLLM(), get_embedder(config, local_embedding=True))
+        manager.get_graph("router")
+        _history_graph_managers[tenant] = manager
+
+
+def get_e5_history_graph():
     request = require_acu_request(for_inference=True)
-    if (not config.acu or not request.router_lifecycle or request.embedding_role != "query"
-            or request.tenant not in config.acu.local_embedding_tenants or not config.e5_history_path):
-        raise KeyError("Historical memory unavailable")
-    with _manager_lock:
-        if request.tenant not in _history_graph_managers:
-            path = Path(config.e5_history_path)
-            if not (path / "chroma.sqlite3").is_file():
-                raise KeyError("Historical memory unavailable")
-            client = chromadb.PersistentClient(
-                path=str(path), settings=chromadb.Settings(anonymized_telemetry=False),
-            )
-            embedder = get_embedder(config, local_embedding=True)
-            storage = ChromaStorage(client=client, collection_prefix=f"acu-{request.tenant}_")
-            _history_graph_managers[request.tenant] = GraphManager(storage, ArchiveLLM(), embedder)
-        return _history_graph_managers[request.tenant]
+    if request.router_lifecycle and request.embedding_role == "query":
+        manager = _history_graph_managers.get(request.tenant)
+        if manager is not None:
+            return manager.get_graph("router")
+    return None
 
 
 def reset_singletons() -> None:

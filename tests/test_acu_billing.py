@@ -309,7 +309,7 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
         assert len(local_calls) == before_rollback
 
 
-def test_archived_e5_recall_stays_opt_in_and_tenant_scoped(acu_app, relay, monkeypatch, tmp_path):
+def test_standard_e5_recall_merges_archive_without_crossing_tenants(acu_app, relay, monkeypatch, tmp_path):
     import chromadb
 
     from plugmem.config import LOCAL_EMBEDDING_MODEL
@@ -333,7 +333,12 @@ def test_archived_e5_recall_stays_opt_in_and_tenant_scoped(acu_app, relay, monke
         for tenant in ("one", "two"):
             storage = ChromaStorage(database, collection_prefix=f"{prefix}{tenant}_")
             storage.create_graph("router")
-            storage.add_semantic("router", semantic_id=0, text=f"{generation} record for {tenant}", embedding=embedding)
+            storage.add_semantic("router", semantic_id=0, text=f"{generation} record for {tenant}",
+                                 confidence=0.9, embedding=embedding)
+            storage.add_semantic("router", semantic_id=1, text=f"filtered {generation} record for {tenant}",
+                                 confidence=0.3, embedding=embedding)
+            storage.add_semantic("router", semantic_id=2, text=f"long {generation} record " + "x" * 1500,
+                                 confidence=0.9, embedding=[0.8, 0.6] + [0.0] * 382)
 
     calls = []
 
@@ -351,23 +356,20 @@ def test_archived_e5_recall_stays_opt_in_and_tenant_scoped(acu_app, relay, monke
         for user_id, tenant, other in ((101, "one", "two"), (102, "two", "one")):
             path = f"/api/v1/internal/router/users/{user_id}/retrieve"
             caller = headers(tenant) | {"X-API-Key": router_key}
-            omitted = client.post(path, headers=caller, json={"observation": "find the fixture"})
-            assert omitted.status_code == 200
-            assert "history" not in omitted.json() and f"old record for {tenant}" not in omitted.text
-            assert f"new record for {tenant}" in omitted.json()["variables"]["semantic_memory"]
-
-            query = {"observation": "find the fixture", "include_history": True}
-            caller["Idempotency-Key"] = str(uuid4())
+            query = {"observation": "find the fixture", "min_confidence": 0.6, "session_id": "fixture"}
             recalled = client.post(path, headers=caller, json=query)
             assert recalled.status_code == 200
-            assert f"old record for {tenant}" in recalled.json()["history"]["semantic_memory"]
-            assert f"old record for {tenant}" not in json_module.dumps(recalled.json()["reasoning_prompt"])
-            assert f"new record for {tenant}" in recalled.json()["variables"]["semantic_memory"]
+            body = recalled.json()
+            semantic = body["variables"]["semantic_memory"]
+            assert set(body) == {"mode", "variables", "reasoning_prompt"}
+            assert f"old record for {tenant}" in semantic and f"new record for {tenant}" in semantic
+            assert f"old record for {tenant}" in json_module.dumps(body["reasoning_prompt"])
+            assert "filtered" not in semantic and len(semantic.strip()) <= 1000
             assert f"record for {other}" not in recalled.text
-            assert client.post(path, headers=caller, json=query).json() == recalled.json()
+            assert client.post(path, headers=caller, json=query).json() == body
             assert client.post(path, headers=headers(tenant), json=query).status_code == 401
             assert client.post("/api/v1/graphs/router/retrieve", headers=headers(tenant), json=query).status_code == 404
-    assert calls == ["Bearer " + CALLER_TOKENS[tenant] for tenant in ("one", "one", "two", "two")]
+    assert calls == ["Bearer " + CALLER_TOKENS[tenant] for tenant in ("one", "two")]
     assert not relay
 
 

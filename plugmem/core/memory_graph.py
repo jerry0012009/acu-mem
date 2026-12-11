@@ -1281,17 +1281,6 @@ class MemoryGraph:
                     for i, n in enumerate(procedural_nodes)
                 )
 
-        _reasoning_map = {
-            "episodic_memory": ("reasoning_episodic", DefaultEpisodicPrompt),
-            "semantic_memory": ("reasoning_semantic", DefaultSemanticPrompt),
-            "procedural_memory": ("reasoning_procedural", DefaultProceduralPrompt),
-        }
-        prompt_name, fallback_cls = _reasoning_map.get(mode, ("reasoning_semantic", DefaultSemanticPrompt))
-        if self.prompts is not None:
-            prompt_template = self.prompts.get(prompt_name, graph_id=self.graph_id)
-        else:
-            prompt_template = fallback_cls()
-
         variables = {
             "goal": goal, "subgoal": subgoal, "state": state, "observation": observation,
             "semantic_memory": semantic_memory_str,
@@ -1299,8 +1288,7 @@ class MemoryGraph:
             "episodic_memory": episodic_memory_str,
             "time": time, "information": episodic_memory_str, "question": observation,
         }
-        rendered = prompt_template.build_messages(variables)
-        rendered_prompt = [{"role": m.role, "content": m.content} for m in rendered]
+        rendered_prompt = self.render_retrieval_prompt(mode, variables)
         from plugmem.api.logging_ctx import current_log_ctx
         ctx = current_log_ctx.get()
         if ctx is not None:
@@ -1326,6 +1314,15 @@ class MemoryGraph:
             "rendered_prompt": rendered_prompt,
             "variables": variables,
         }
+
+    def render_retrieval_prompt(self, mode, variables):
+        prompt_name, fallback = {
+            "episodic_memory": ("reasoning_episodic", DefaultEpisodicPrompt),
+            "procedural_memory": ("reasoning_procedural", DefaultProceduralPrompt),
+        }.get(mode, ("reasoning_semantic", DefaultSemanticPrompt))
+        template = (self.prompts.get(prompt_name, graph_id=self.graph_id)
+                    if self.prompts is not None else fallback())
+        return [{"role": message.role, "content": message.content} for message in template.build_messages(variables)]
 
     def retrieve_and_reason(
         self,

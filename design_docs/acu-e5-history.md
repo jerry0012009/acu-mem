@@ -7,13 +7,13 @@ Each account's historical and live graphs retain their original node IDs and
 links within their respective database. New memories and recall audit entries
 continue writing to the live E5 namespace.
 
-Use the existing authenticated internal Router retrieve endpoint with the
-account's usual credentials and `include_history: true` for a local historical
-lookup. The top-level `history` object reports matches from the account's legacy
-graph, and `variables` and `reasoning_prompt` retain their live-only results.
-Standard Router retrieval leaves the option unset. This keeps historical text
-out of upstream model prompts. The lookup reuses the live E5 query vectors
-within the same operation and uses the same receipt and account isolation.
+The existing authenticated Router retrieval endpoint uses both graphs for the
+account's default recall. Each graph evaluates the filters and follows links
+inside its own namespace. PlugMem then orders the selected semantic and
+procedural candidates by their existing scores, deduplicates identical text,
+and applies the Router's 1,000-character limit before returning the usual
+fields. It reuses the same E5 query vectors and caller receipt across both
+graphs. Recall audits record live and historical selected IDs separately.
 
 Remove `PLUGMEM_E5_HISTORY_PATH` and gracefully restart PlugMem to withdraw the
 historical lookup. Retain the archive, source backup, live Chroma directory, and

@@ -57,6 +57,8 @@ def _write_audit(
             query_tags=audit.get("query_tags", []),
             selected_semantic_ids=audit.get("selected_semantic_ids", []),
             selected_procedural_ids=audit.get("selected_procedural_ids", []),
+            history_semantic_ids=audit.get("history_semantic_ids"),
+            history_procedural_ids=audit.get("history_procedural_ids"),
             n_messages=n_messages,
             embedding=observation_embedding,
         )
@@ -78,6 +80,8 @@ def _audit_from_trace(result: Dict[str, Any]) -> Dict[str, Any]:
         "query_tags": plan.get("query_tags", []),
         "selected_semantic_ids": selected.get("semantic_ids", []),
         "selected_procedural_ids": selected.get("procedural_ids", []),
+        "history_semantic_ids": selected.get("history_semantic_ids"),
+        "history_procedural_ids": selected.get("history_procedural_ids"),
     }
 
 router = APIRouter(prefix="/graphs", tags=["retrieval"], dependencies=[Depends(require_api_key)])
@@ -134,24 +138,75 @@ def _parse_value_funcs(body: Union[RetrieveRequest, ReasonRequest]):
     return tag_relevant, semantic_relevant, procedural_relevant, subgoal_relevant, semantic_relevant4episodic
 
 
-@router.post("/{graph_id}/retrieve", response_model=RetrieveResponse, response_model_exclude_unset=True)
+def _combine_recall(graph, result, history_graph, history):
+    variables = result["variables"]
+    remaining = 1000
+    for kind, heading, title, accessor in (
+        ("semantic", "Fact", "Sem", "get_semantic_memory"),
+        ("procedural", "Experience", "Proc", "get_procedural_memory"),
+    ):
+        field = f"{kind}_memory"
+        candidates = []
+        graphs = [(True, history_graph, history)]
+        if graph is not history_graph:
+            graphs.insert(0, (False, graph, result))
+        for archived, current_graph, current in graphs:
+            trace = current["trace"][kind]
+            nodes = getattr(current_graph, f"{kind}_id2node")
+            for candidate in trace.get(f"{kind}_candidates", []):
+                if candidate["selected"]:
+                    identifier = candidate[f"{kind}_id"]
+                    passage = getattr(nodes[identifier], accessor)()
+                    candidates.append((candidate["value"], archived, identifier, passage))
+        if not candidates:
+            continue
+        if kind == "procedural" and variables["semantic_memory"].strip() not in ("", "No relevant fact"):
+            remaining -= 2
+        candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+        limit = result["trace"][kind].get("k", history["trace"][kind].get("k", 0))
+        seen = set()
+        rows = []
+        live_ids = []
+        history_ids = []
+        for _, archived, identifier, passage in candidates:
+            if len(rows) >= limit or remaining <= 0:
+                break
+            if passage in seen:
+                continue
+            seen.add(passage)
+            label = f"{heading} {len(rows)} ({title} Node {identifier}): "
+            if remaining <= len(label):
+                break
+            line = label + passage + "\n"
+            if len(line) > remaining:
+                line = line[:remaining - 1] + "…"
+            remaining -= len(line)
+            rows.append(line)
+            (history_ids if archived else live_ids).append(identifier)
+        variables[field] = "".join(rows)
+        result["selected"][f"{kind}_ids"] = live_ids
+        result["selected"][f"history_{kind}_ids"] = history_ids
+    result["rendered_prompt"] = graph.render_retrieval_prompt(result["mode"], variables)
+
+
+@router.post("/{graph_id}/retrieve", response_model=RetrieveResponse)
 @acu_request_worker
 def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     request = current_acu_request.get()
-    if body.include_history:
-        if request is None:
-            raise HTTPException(status_code=404, detail="Historical memory unavailable")
-        try:
-            history_manager = get_e5_history_graph()
-        except KeyError:
-            raise HTTPException(status_code=404, detail="Historical memory unavailable") from None
+    history_graph = None
+    if request and request.router_lifecycle and graph_id == "router" and body.mode is None:
+        history_graph = get_e5_history_graph()
+    if history_graph is not None:
         request.operation_embeddings = {}
     try:
         graph = _get_graph(graph_id)
     except HTTPException:
-        if request and request.router_lifecycle and not body.include_history:
+        if history_graph is not None:
+            graph = history_graph
+        elif request and request.router_lifecycle:
             return RetrieveResponse(mode="semantic_memory", reasoning_prompt=[], variables={})
-        raise
+        else:
+            raise
     use_planner = request is None
 
     tag_rel, sem_rel, proc_rel, sub_rel, ep_rel = _parse_value_funcs(body)
@@ -175,26 +230,20 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     )
     with with_phase("retrieve"):
         result = graph.retrieve_with_trace(**args)
-        history = None
-        if body.include_history:
-            try:
-                history_graph = history_manager.get_graph(graph_id)
-            except KeyError:
-                raise HTTPException(status_code=404, detail="Historical memory unavailable") from None
-            history = history_graph.retrieve_with_trace(**args)
+        if history_graph is not None:
+            history = result if graph is history_graph else history_graph.retrieve_with_trace(**args)
+            _combine_recall(graph, result, history_graph, history)
 
     messages = result.get("rendered_prompt", [])
     variables = result.get("variables", {})
     mode = result.get("mode", "semantic_memory")
     audit = _audit_from_trace(result)
 
-    _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
-                 observation_embedding=result.get("observation_embedding"))
+    if graph is not history_graph:
+        _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
+                     observation_embedding=result.get("observation_embedding"))
 
-    response = RetrieveResponse(mode=mode, reasoning_prompt=messages, variables=variables)
-    if history is not None:
-        response.history = history.get("variables", {})
-    return response
+    return RetrieveResponse(mode=mode, reasoning_prompt=messages, variables=variables)
 
 
 @router.post("/{graph_id}/reason", response_model=ReasonResponse)

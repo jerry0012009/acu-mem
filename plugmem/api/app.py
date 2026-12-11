@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from plugmem import __version__
 from plugmem.api.auth import ACURequestMiddleware
-from plugmem.api.dependencies import get_acu_ledger, get_config
+from plugmem.api.dependencies import get_acu_ledger, get_config, preload_e5_history
 from plugmem.api.routes import demo, inspector, extract, graphs, health, memories, retrieval
 from plugmem.clients.acu import ACUInferenceError
 
@@ -116,6 +116,7 @@ def create_app() -> FastAPI:
         config = get_config()
         if config.acu:
             get_acu_ledger(config.acu.state_path)
+            preload_e5_history()
         logger.info("PlugMem service v%s starting", __version__)
         yield
 
