@@ -67,13 +67,6 @@ def under_pressure():
     return available < 8000 * 1024
 
 
-def lease_open(gate):
-    try:
-        return 0 <= time.time() - gate.stat().st_mtime < 86400
-    except FileNotFoundError:
-        return False
-
-
 @dataclass(eq=False)
 class Job:
     role: str
@@ -87,9 +80,8 @@ class Job:
 
 
 class Scheduler:
-    def __init__(self, model, gate):
+    def __init__(self, model):
         self.model = model
-        self.gate = gate
         self.active = set()
         self.current = None
         self.ready = asyncio.Event()
@@ -99,8 +91,6 @@ class Scheduler:
         self.buckets = {"query": (2.0, time.monotonic()), "passage": (12.0, time.monotonic())}
 
     def status(self):
-        if not lease_open(self.gate):
-            return "closed"
         now = time.monotonic()
         try:
             pressure = under_pressure()
@@ -266,10 +256,10 @@ def create_app(scheduler):
     return app
 
 
-async def serve(directory, gate, socket_path):
+async def serve(directory, socket_path):
     model = Model(directory)
     model.encode("synthetic warmup", "query", ort.RunOptions(), threading.Event())
-    scheduler = Scheduler(model, gate)
+    scheduler = Scheduler(model)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         if socket_path.is_socket():
             socket_path.unlink()
@@ -296,7 +286,6 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", type=Path, required=True)
-    parser.add_argument("--gate", type=Path, required=True)
     parser.add_argument("--socket", type=Path, required=True)
     arguments = parser.parse_args()
-    asyncio.run(serve(arguments.model_dir, arguments.gate, arguments.socket))
+    asyncio.run(serve(arguments.model_dir, arguments.socket))
