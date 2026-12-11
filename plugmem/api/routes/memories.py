@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from plugmem.api.auth import require_api_key
 from plugmem.api.dependencies import api_lock, get_embedder, get_graph_manager, get_llm
 from plugmem.api.schemas import MemoryInsertRequest, MemoryInsertResponse
-from plugmem.clients.acu import acu_request_worker, current_acu_request
+from plugmem.clients.acu import ACUInferenceError, acu_request_worker, current_acu_request
 from plugmem.core.memory import Memory
-from plugmem.core.trajectory import SHORT_TRAJECTORY_LINKS, WINDOW_CHARS, structure_trajectory
+from plugmem.core.trajectory import SHORT_TRAJECTORY_LINKS, WINDOW_CHARS, embed_trajectory, structure_trajectory
+from plugmem.inference.retrieving import get_new_subgoal
 from plugmem.graph_manager import GraphManager
 
 logger = logging.getLogger(__name__)
@@ -87,7 +88,24 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
             for kind in ("semantic", "procedural"):
                 for item in mem.memory[kind]:
                     item.setdefault("confidence", 0.6)
+    if request and request.embedding_role == "passage":
+        if "episodic" not in mem.memory_embedding:
+            embed_trajectory(mem)
+        existing_subgoals = set(graph.subgoal2node)
+        for item, vectors in zip(mem.memory["procedural"], mem.memory_embedding["procedural"], strict=True):
+            if not item.get("procedural_memory"):
+                continue
+            subgoal = item["subgoal"]
+            if subgoal in existing_subgoals:
+                merged = get_new_subgoal(graph.consolidation_llm, subgoal, subgoal,
+                                         prompts=graph.prompts, graph_id=graph.graph_id)
+                vectors["subgoal"] = embedder.embed(merged)
+            existing_subgoals.add(subgoal)
     with api_lock:
+        if request and request.embedding_role == "passage":
+            if request.disconnected.is_set():
+                raise ACUInferenceError(502, "Local embedding caller disconnected")
+            request.graph_write_started = True
         graph.insert(mem)
         stats = graph.storage.get_graph_stats(graph.graph_id)
     return MemoryInsertResponse(status="ok", stats=stats)

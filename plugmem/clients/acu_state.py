@@ -44,6 +44,22 @@ class ACULedger:
                     PRIMARY KEY (tenant, operation_id, step),
                     FOREIGN KEY (tenant, operation_id) REFERENCES operations (tenant, operation_id)
                 );
+                CREATE TABLE IF NOT EXISTS pilot_retries (
+                    tenant TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    PRIMARY KEY (tenant, operation_id),
+                    FOREIGN KEY (tenant, operation_id) REFERENCES operations (tenant, operation_id)
+                );
+                CREATE TABLE IF NOT EXISTS pilot_steps (
+                    tenant TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    logical_step INTEGER NOT NULL,
+                    physical_step INTEGER NOT NULL,
+                    result BLOB,
+                    retryable INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant, operation_id, logical_step),
+                    FOREIGN KEY (tenant, operation_id, physical_step) REFERENCES model_steps (tenant, operation_id, step)
+                );
             """)
 
     @contextmanager
@@ -57,7 +73,7 @@ class ACULedger:
         return digest(service_key.encode("ascii"), f"plugmem-caller-v1\n{tenant}\n{bearer}".encode("ascii"), "sha256")
 
     def begin(
-        self, scope: tuple[str, str], caller_mac: bytes, request_hash: bytes,
+        self, scope: tuple[str, str], caller_mac: bytes, request_hash: bytes, pilot_learning: bool = False,
     ) -> tuple[str, bytes | None, int]:
         with self.connect() as db:
             inserted = db.execute(
@@ -74,7 +90,58 @@ class ACULedger:
             step_count, = db.execute(
                 "SELECT count(*) FROM model_steps WHERE tenant=? AND operation_id=?", scope,
             ).fetchone()
+            if pilot_learning and result is None and db.execute(
+                "DELETE FROM pilot_retries WHERE tenant=? AND operation_id=?", scope,
+            ).rowcount == 1:
+                return "new", None, step_count
             return "existing", result, step_count
+
+    def reserve_pilot_step(self, scope, logical_step, endpoint, payload):
+        request_hash = sha256(payload).digest()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT pilot_steps.result, pilot_steps.retryable, model_steps.endpoint, model_steps.request_hash "
+                "FROM pilot_steps JOIN model_steps USING (tenant, operation_id) "
+                "WHERE tenant=? AND operation_id=? AND logical_step=? AND step=physical_step",
+                (*scope, logical_step),
+            ).fetchone()
+            if row:
+                result, retryable, previous_endpoint, previous_hash = row
+                if previous_endpoint != endpoint or previous_hash != request_hash:
+                    return None, None, 0
+                if result is not None:
+                    return None, result, 0
+                if not retryable:
+                    return None, None, 0
+            physical, = db.execute(
+                "SELECT coalesce(max(step), 0) + 1 FROM model_steps WHERE tenant=? AND operation_id=?", scope,
+            ).fetchone()
+            call_key = str(uuid4())
+            db.execute(
+                "INSERT INTO model_steps VALUES (?,?,?,?,?,?)", (*scope, physical, call_key, endpoint, request_hash),
+            )
+            db.execute(
+                "INSERT INTO pilot_steps VALUES (?,?,?,?,NULL,0) ON CONFLICT (tenant, operation_id, logical_step) "
+                "DO UPDATE SET physical_step=excluded.physical_step, retryable=0",
+                (*scope, logical_step, physical),
+            )
+            return call_key, None, physical
+
+    def checkpoint_pilot_step(self, scope, logical_step, result):
+        with self.connect() as db:
+            db.execute(
+                "UPDATE pilot_steps SET result=? WHERE tenant=? AND operation_id=? AND logical_step=?",
+                (result, *scope, logical_step),
+            )
+
+    def mark_pilot_retry(self, scope, logical_step=None):
+        with self.connect() as db:
+            if logical_step is not None:
+                db.execute(
+                    "UPDATE pilot_steps SET retryable=1 WHERE tenant=? AND operation_id=? AND logical_step=? AND result IS NULL",
+                    (*scope, logical_step),
+                )
+            db.execute("INSERT OR IGNORE INTO pilot_retries VALUES (?,?)", scope)
 
     def reserve_step(self, scope: tuple[str, str], step: int, endpoint: str, payload: bytes) -> str:
         call_key = str(uuid4())
@@ -88,15 +155,20 @@ class ACULedger:
     def complete(self, scope: tuple[str, str], result: bytes) -> None:
         with self.connect() as db:
             db.execute("UPDATE operations SET result=? WHERE tenant=? AND operation_id=?", (result, *scope))
+            db.execute("DELETE FROM pilot_steps WHERE tenant=? AND operation_id=?", scope)
+            db.execute("DELETE FROM pilot_retries WHERE tenant=? AND operation_id=?", scope)
 
     def operation_status(self, scope: tuple[str, str], caller_mac: bytes) -> str | None:
         with self.connect() as db:
             row = db.execute(
-                "SELECT caller_mac, result IS NOT NULL FROM operations WHERE tenant=? AND operation_id=?", scope,
+                "SELECT caller_mac, result IS NOT NULL, pilot_retries.operation_id IS NOT NULL FROM operations "
+                "LEFT JOIN pilot_retries USING (tenant, operation_id) WHERE tenant=? AND operation_id=?", scope,
             ).fetchone()
-        if row and compare_digest(row[0], caller_mac):
-            return "completed" if row[1] else "reserved"
-        return None
+        if row is None:
+            return None
+        if not compare_digest(row[0], caller_mac):
+            return "unavailable"
+        return "completed" if row[1] else "retryable" if row[2] else "reserved"
 
     def find_step(self, scope: tuple[str, str], caller_mac: bytes, step: int) -> str | None:
         with self.connect() as db:

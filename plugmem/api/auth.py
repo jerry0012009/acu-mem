@@ -5,7 +5,9 @@ import json
 import re
 from hashlib import sha256
 from hmac import compare_digest
-from time import monotonic
+from math import ceil
+from pathlib import Path
+from time import monotonic, time
 
 from anyio import CapacityLimiter, Event, WouldBlock, create_task_group, to_thread
 from fastapi import Depends, HTTPException, Security, status
@@ -26,6 +28,7 @@ _router_path = re.compile(r"/api/v1/internal/router/users/([1-9][0-9]{0,17})/(re
 _router_operation_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]{{0,17}})/operations/({_uuid4})")
 _router_health = "/api/v1/internal/router/health"
 _max_operation_bytes = 16 * 1024 * 1024
+_learning_retry_protocol = "acu-mem-learning-retry-v1"
 
 
 def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
@@ -43,6 +46,7 @@ class ACURequestMiddleware:
         self.app = app
         self.local_recalls = CapacityLimiter(4)
         self.local_writes = CapacityLimiter(1)
+        self.next_learning = 0.0
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith("/api/v1/"):
@@ -124,10 +128,14 @@ class ACURequestMiddleware:
                 operation_status = await to_thread.run_sync(
                     ledger.operation_status, (tenant, router_operation[2]), caller_mac,
                 )
-                if operation_status is None:
+                if operation_status is None and local_embedding:
+                    response = JSONResponse({"state": "not_found", "protocol": _learning_retry_protocol}, status_code=404)
+                elif operation_status in (None, "unavailable"):
                     response = JSONResponse({"detail": "ACU operation unavailable"}, status_code=404)
+                elif operation_status == "retryable" and local_embedding:
+                    response = JSONResponse({"state": "retryable", "protocol": _learning_retry_protocol})
                 else:
-                    response = JSONResponse({"state": operation_status})
+                    response = JSONResponse({"state": "completed" if operation_status == "completed" else "reserved"})
                 await response(sanitized_scope, receive, send_without_credentials)
                 return
             if router_path and scope["method"] == "POST":
@@ -142,7 +150,10 @@ class ACURequestMiddleware:
                 try:
                     limiter.acquire_nowait()
                 except WouldBlock:
-                    await JSONResponse({"detail": "Local embedding lifecycle is busy"}, status_code=429)(sanitized_scope, receive, send_without_credentials)
+                    detail = {"detail": "Local embedding lifecycle is busy"}
+                    if request.embedding_role == "passage":
+                        detail["code"] = "acu_mem_learning_busy"
+                    await JSONResponse(detail, status_code=429)(sanitized_scope, receive, send_without_credentials)
                     return
                 try:
                     await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
@@ -198,7 +209,25 @@ class ACURequestMiddleware:
         operation = (request.tenant, ids[0])
         request_hash = sha256(b"POST\n" + scope["path"].encode("utf-8") + b"\n" + raw).digest()
         caller_mac = ledger.caller_mac(config.service_key, request.tenant, bearer)
-        state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash)
+        pilot_learning = request.embedding_role == "passage"
+        if request.embedding_role:
+            existing = await to_thread.run_sync(ledger.operation_status, operation, caller_mac)
+            if existing != "completed":
+                try:
+                    age = time() - Path(config.local_embedding_gate).stat().st_mtime
+                except OSError:
+                    age = -1
+                if not 0 <= age < 86400:
+                    await JSONResponse({"detail": "Local embedding trial is closed"}, status_code=503)(scope, receive, send)
+                    return
+                now = monotonic()
+                if pilot_learning and existing is None:
+                    if now < self.next_learning:
+                        await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
+                                           status_code=429, headers={"Retry-After": str(ceil(self.next_learning - now))})(scope, receive, send)
+                        return
+                    self.next_learning = now + 120
+        state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash, pilot_learning)
         if state == "conflict":
             await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)
             return
@@ -232,6 +261,8 @@ class ACURequestMiddleware:
                 if message["status"] == 200:
                     response_start = message
                     return
+                if pilot_learning and request.retryable_step is not None and not request.graph_write_started:
+                    await to_thread.run_sync(ledger.mark_pilot_retry, operation, request.retryable_step)
             if message["type"] == "http.response.body" and response_start is not None:
                 result = message.get("body", b"")
                 if message.get("more_body") or _json_contains_secret(result, bearer, config.service_key):

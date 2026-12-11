@@ -43,6 +43,8 @@ class ACURequest:
     router_lifecycle: bool = False
     embedding_role: str | None = None
     embedding_deadline: float | None = None
+    graph_write_started: bool = False
+    retryable_step: int | None = None
     disconnected: Event = field(default_factory=Event, repr=False)
     learning_embeddings: dict[tuple[str, str, str | None, str], tuple[float, ...]] | None = field(
         default=None, init=False, repr=False,
@@ -144,15 +146,37 @@ class ACURelay:
         if matches_secret(wire_payload, bearer, self._config.service_key):
             raise ACUInferenceError(400, "Credentials belong in authentication headers")
         request.step += 1
-        call_key = request.ledger.reserve_step((request.tenant, request.operation_id), request.step, path, wire_payload)
+        scope = (request.tenant, request.operation_id)
+        pilot_learning = request.embedding_role == "passage"
+        if pilot_learning:
+            if request.graph_write_started:
+                raise ACUInferenceError(502, "Local learning cannot start inference after graph writes")
+            if request.step > 256:
+                raise ACUInferenceError(413, "Local learning exceeded its model step limit")
+            call_key, cached, physical_step = request.ledger.reserve_pilot_step(scope, request.step, path, wire_payload)
+            if cached is not None:
+                return json.loads(cached)
+            if call_key is None:
+                raise ACUInferenceError(409, "ACU model step cannot safely resume")
+        else:
+            call_key = request.ledger.reserve_step(scope, request.step, path, wire_payload)
+            physical_step = request.step
         headers = {**self._headers(bearer), "Content-Type": "application/json", "Idempotency-Key": call_key}
         url = f"{self._config.base_url}/{path}"
         if path == "embeddings" and payload["model"] == LOCAL_EMBEDDING_MODEL:
             remaining = timeout if request.embedding_deadline is None else min(timeout, request.embedding_deadline - monotonic())
             try:
-                return decode(run(self._local_embedding, request, url, headers, wire_payload, remaining))
+                decoded = decode(run(self._local_embedding, request, url, headers, wire_payload, remaining))
             except (httpx.HTTPError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
-                raise ACUInferenceError(502, "Local embedding result unavailable", step=request.step) from None
+                raise ACUInferenceError(502, "Local embedding result unavailable", step=physical_step) from None
+            except ACUInferenceError as error:
+                if pilot_learning and error.status in (429, 503, 504):
+                    request.retryable_step = request.step
+                raise ACUInferenceError(error.status, "Local embedding result unavailable", step=physical_step) from None
+            if pilot_learning:
+                checkpoint = json.dumps(decoded, allow_nan=False).encode("utf-8")
+                request.ledger.checkpoint_pilot_step(scope, request.step, checkpoint)
+            return decoded
         try:
             with requests.Session() as session:
                 session.trust_env = False
@@ -167,14 +191,20 @@ class ACURelay:
                     if isinstance(result, dict) and not matches_secret(
                         json.dumps(result, ensure_ascii=False).encode("utf-8"), bearer, self._config.service_key,
                     ):
-                        return decode(result)
+                        decoded = decode(result)
+                        if pilot_learning:
+                            checkpoint = json.dumps(decoded, allow_nan=False).encode("utf-8")
+                            if len(checkpoint) > 256 * 1024:
+                                raise ValueError("Pilot model result exceeds checkpoint size")
+                            request.ledger.checkpoint_pilot_step(scope, request.step, checkpoint)
+                        return decoded
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
             pass
         receipt = self.receipt(bearer, call_key)
         detail = "ACU inference result unavailable. Billing outcome is unknown or pending."
         if receipt["state"] == "completed":
             detail = "ACU settlement is confirmed and the inference result is unavailable."
-        raise ACUInferenceError(502, detail, step=request.step, receipt=receipt)
+        raise ACUInferenceError(502, detail, step=physical_step, receipt=receipt)
 
     async def _local_embedding(self, request, url, headers, wire_payload, remaining):
         if remaining <= 0 or request.disconnected.is_set():
@@ -198,7 +228,7 @@ class ACURelay:
         if result is None:
             raise TimeoutError
         if result.status_code != 200:
-            status = result.status_code if result.status_code in (401, 403, 429, 503) else 502
+            status = result.status_code if result.status_code in (401, 403, 429, 503, 504) else 502
             raise ACUInferenceError(status, "Local embedding result unavailable", step=request.step)
         data = result.json()
         if not isinstance(data, dict) or matches_secret(result.content, request.bearer, self._config.service_key):
@@ -247,7 +277,7 @@ class ACUEmbeddingClient(EmbeddingClient):
         if local:
             if request.disconnected.is_set():
                 raise ACUInferenceError(502, "Local embedding caller disconnected")
-            inputs = [f"{role}: {text[:min(self._max_text_len, 2048)]}" for text in texts]
+            inputs = [role + ": " + (text[:min(self._max_text_len, 2048)] or "\n") for text in texts]
             timeout, batch_limit = (2, 2) if role == "query" else (13, 8)
         else:
             inputs = [text[:self._max_text_len] for text in texts]
