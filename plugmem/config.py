@@ -113,3 +113,4 @@ class PlugMemConfig:
     embedding_max_text_len: int = 8192
 
     acu: ACUConfig | None = None
+    e5_history_path: str = ""

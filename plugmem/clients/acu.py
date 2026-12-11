@@ -48,16 +48,16 @@ class ACURequest:
     retryable_step: int | None = None
     disconnected: Event = field(default_factory=Event, repr=False)
     idle_grant: str | None = field(default=None, repr=False)
-    learning_embeddings: dict[tuple[str, str, str | None, str], tuple[float, ...]] | None = field(
+    operation_embeddings: dict[tuple[str, str, str | None, str], tuple[float, ...]] | None = field(
         default=None, init=False, repr=False,
     )
 
     def revoke(self) -> None:
         self.bearer = None
         self.idle_grant = None
-        if self.learning_embeddings is not None:
-            self.learning_embeddings.clear()
-            self.learning_embeddings = None
+        if self.operation_embeddings is not None:
+            self.operation_embeddings.clear()
+            self.operation_embeddings = None
 
     @property
     def credential(self) -> str | None:
@@ -343,7 +343,7 @@ class ACUEmbeddingClient(EmbeddingClient):
                 vectors.extend(self._embed(chunk if batch else chunk[0], count=len(chunk), timeout=timeout))
             return vectors
 
-        memo = request.learning_embeddings
+        memo = request.operation_embeddings
         if memo is None:
             return embed_all(inputs)
 

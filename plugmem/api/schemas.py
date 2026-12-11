@@ -152,6 +152,7 @@ class RetrieveRequest(BaseModel):
         None,
         description="If set, the recall is logged against this session id.",
     )
+    include_history: bool = False
     tag_k: Optional[int] = None
     tag_threshold: Optional[float] = None
     semantic_k: Optional[int] = None
@@ -168,6 +169,7 @@ class RetrieveResponse(BaseModel):
     mode: str
     reasoning_prompt: List[Dict[str, str]]
     variables: Dict[str, Any] = Field(default_factory=dict)
+    history: Optional[Dict[str, Any]] = None
 
 
 class ReasonRequest(BaseModel):

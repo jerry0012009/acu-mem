@@ -7,7 +7,7 @@ from typing import Any, Dict, Union
 from fastapi import APIRouter, Depends, HTTPException
 
 from plugmem.api.auth import require_api_key
-from plugmem.api.dependencies import get_graph_manager, api_lock
+from plugmem.api.dependencies import get_e5_history_graph, get_graph_manager, api_lock
 from plugmem.api.schemas import (
     ConsolidateRequest,
     ConsolidateResponse,
@@ -134,39 +134,54 @@ def _parse_value_funcs(body: Union[RetrieveRequest, ReasonRequest]):
     return tag_relevant, semantic_relevant, procedural_relevant, subgoal_relevant, semantic_relevant4episodic
 
 
-@router.post("/{graph_id}/retrieve", response_model=RetrieveResponse)
+@router.post("/{graph_id}/retrieve", response_model=RetrieveResponse, response_model_exclude_unset=True)
 @acu_request_worker
 def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     request = current_acu_request.get()
+    if body.include_history:
+        if request is None:
+            raise HTTPException(status_code=404, detail="Historical memory unavailable")
+        try:
+            history_manager = get_e5_history_graph()
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Historical memory unavailable") from None
+        request.operation_embeddings = {}
     try:
         graph = _get_graph(graph_id)
     except HTTPException:
-        if request and request.router_lifecycle:
+        if request and request.router_lifecycle and not body.include_history:
             return RetrieveResponse(mode="semantic_memory", reasoning_prompt=[], variables={})
         raise
     use_planner = request is None
 
     tag_rel, sem_rel, proc_rel, sub_rel, ep_rel = _parse_value_funcs(body)
-
+    args = dict(
+        goal=body.goal,
+        subgoal=body.subgoal,
+        state=body.state,
+        observation=body.observation,
+        time=body.time,
+        task_type=body.task_type,
+        mode=body.mode,
+        min_confidence=body.min_confidence,
+        source_in=body.source_in,
+        tag_relevant=tag_rel,
+        semantic_relevant=sem_rel,
+        procedural_relevant=proc_rel,
+        subgoal_relevant=sub_rel,
+        semantic_relevant4episodic=ep_rel,
+        auto_plan=use_planner,
+        include_procedural=not use_planner and body.mode is None,
+    )
     with with_phase("retrieve"):
-        result = graph.retrieve_with_trace(
-            goal=body.goal,
-            subgoal=body.subgoal,
-            state=body.state,
-            observation=body.observation,
-            time=body.time,
-            task_type=body.task_type,
-            mode=body.mode,
-            min_confidence=body.min_confidence,
-            source_in=body.source_in,
-            tag_relevant=tag_rel,
-            semantic_relevant=sem_rel,
-            procedural_relevant=proc_rel,
-            subgoal_relevant=sub_rel,
-            semantic_relevant4episodic=ep_rel,
-            auto_plan=use_planner,
-            include_procedural=not use_planner and body.mode is None,
-        )
+        result = graph.retrieve_with_trace(**args)
+        history = None
+        if body.include_history:
+            try:
+                history_graph = history_manager.get_graph(graph_id)
+            except KeyError:
+                raise HTTPException(status_code=404, detail="Historical memory unavailable") from None
+            history = history_graph.retrieve_with_trace(**args)
 
     messages = result.get("rendered_prompt", [])
     variables = result.get("variables", {})
@@ -176,11 +191,10 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
                  observation_embedding=result.get("observation_embedding"))
 
-    return RetrieveResponse(
-        mode=mode,
-        reasoning_prompt=messages,
-        variables=variables,
-    )
+    response = RetrieveResponse(mode=mode, reasoning_prompt=messages, variables=variables)
+    if history is not None:
+        response.history = history.get("variables", {})
+    return response
 
 
 @router.post("/{graph_id}/reason", response_model=ReasonResponse)

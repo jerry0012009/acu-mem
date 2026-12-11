@@ -309,6 +309,68 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
         assert len(local_calls) == before_rollback
 
 
+def test_archived_e5_recall_stays_opt_in_and_tenant_scoped(acu_app, relay, monkeypatch, tmp_path):
+    import chromadb
+
+    from plugmem.config import LOCAL_EMBEDDING_MODEL
+    from plugmem.storage.chroma import ChromaStorage
+
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one","102":"two"}')
+    archive = tmp_path / "archive"
+    live = tmp_path / "live"
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one,two")
+    monkeypatch.setenv("PLUGMEM_E5_HISTORY_PATH", str(archive))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(live))
+    embedding = [1.0] + [0.0] * 383
+    for folder, prefix, generation in ((archive, "acu-", "old"), (live, "acu-e5u8-761b726d-", "new")):
+        settings = chromadb.Settings(anonymized_telemetry=False) if folder == archive else None
+        database = chromadb.PersistentClient(path=str(folder), settings=settings)
+        for tenant in ("one", "two"):
+            storage = ChromaStorage(database, collection_prefix=f"{prefix}{tenant}_")
+            storage.create_graph("router")
+            storage.add_semantic("router", semantic_id=0, text=f"{generation} record for {tenant}", embedding=embedding)
+
+    calls = []
+
+    async def local_provider(client, url, *, content, headers):
+        payload = json_module.loads(content)
+        assert url == PRIVATE_BASE + "/embeddings"
+        assert payload == {"model": LOCAL_EMBEDDING_MODEL, "input": "query: find the fixture"}
+        calls.append(headers["Authorization"])
+        return httpx.Response(200, json={"model": LOCAL_EMBEDDING_MODEL, "data": [
+            {"index": 0, "embedding": embedding},
+        ]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", local_provider)
+    with TestClient(acu_app) as client:
+        for user_id, tenant, other in ((101, "one", "two"), (102, "two", "one")):
+            path = f"/api/v1/internal/router/users/{user_id}/retrieve"
+            caller = headers(tenant) | {"X-API-Key": router_key}
+            omitted = client.post(path, headers=caller, json={"observation": "find the fixture"})
+            assert omitted.status_code == 200
+            assert "history" not in omitted.json() and f"old record for {tenant}" not in omitted.text
+            assert f"new record for {tenant}" in omitted.json()["variables"]["semantic_memory"]
+
+            query = {"observation": "find the fixture", "include_history": True}
+            caller["Idempotency-Key"] = str(uuid4())
+            recalled = client.post(path, headers=caller, json=query)
+            assert recalled.status_code == 200
+            assert f"old record for {tenant}" in recalled.json()["history"]["semantic_memory"]
+            assert f"old record for {tenant}" not in json_module.dumps(recalled.json()["reasoning_prompt"])
+            assert f"new record for {tenant}" in recalled.json()["variables"]["semantic_memory"]
+            assert f"record for {other}" not in recalled.text
+            assert client.post(path, headers=caller, json=query).json() == recalled.json()
+            assert client.post(path, headers=headers(tenant), json=query).status_code == 401
+            assert client.post("/api/v1/graphs/router/retrieve", headers=headers(tenant), json=query).status_code == 404
+    assert calls == ["Bearer " + CALLER_TOKENS[tenant] for tenant in ("one", "one", "two", "two")]
+    assert not relay
+
+
 @pytest.mark.parametrize("followup", ["success", "write_failure", "graph_change", "disconnect"])
 def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, monkeypatch, tmp_path, followup):
     from plugmem.clients.acu import current_acu_request
@@ -705,7 +767,7 @@ def test_learning_embedding_memo_checks_scope_and_does_not_cache_failure(acu_app
     @acu_app.post("/api/v1/test-learning-memo")
     async def test_route():
         request = current_acu_request.get()
-        request.learning_embeddings = {}
+        request.operation_embeddings = {}
         with pytest.raises(ACUInferenceError, match="unavailable"):
             deps.get_embedder().embed("retry")
         first = deps.get_embedder().embed("retry")
