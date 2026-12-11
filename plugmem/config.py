@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlsplit
 
+LOCAL_EMBEDDING_MODEL = "local/multilingual-e5-small-u8-761b726d"
+
 
 @dataclass(frozen=True)
 class ACUConfig:
@@ -17,11 +19,13 @@ class ACUConfig:
     state_path: str
     router_key: str = field(default="", repr=False)
     router_accounts: dict[str, str] = field(default_factory=dict)
+    local_embedding_tenants: frozenset[str] = frozenset()
 
     @classmethod
     def parse(
         cls, base_url: str, llm_model: str, embedding_model: str, tenant_keys: str,
         service_key: str, state_path: str, router_key: str = "", router_accounts: str = "{}",
+        local_embedding_tenants: str = "",
     ) -> ACUConfig:
         try:
             url = urlsplit(base_url)
@@ -69,8 +73,11 @@ class ACUConfig:
             or router_key in keys.values() or router_key == service_key or not accounts
         ):
             raise ValueError("Router lifecycle requires a distinct key and verified account mappings")
+        local_tenants = frozenset(local_embedding_tenants.split(",")) if local_embedding_tenants else frozenset()
+        if embedding_model == LOCAL_EMBEDDING_MODEL or not local_tenants.issubset(accounts.values()):
+            raise ValueError("Local embedding requires an explicit list of mapped Router tenants")
         return cls(base_url.rstrip("/"), llm_model, embedding_model, keys, service_key, state_path,
-                   router_key, accounts)
+                   router_key, accounts, local_tenants)
 
 
 @dataclass

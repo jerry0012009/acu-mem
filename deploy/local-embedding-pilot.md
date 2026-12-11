@@ -1,0 +1,11 @@
+# ACU local embedding pilot
+
+`PLUGMEM_LOCAL_EMBEDDING_TENANTS` accepts a comma-separated list of tenant aliases already mapped to Router accounts. An empty list selects the existing embedding model and collections for all tenants. Enrolled Router calls use `local/multilingual-e5-small-u8-761b726d` and the `acu-e5u8-761b726d-<tenant>_` collection prefix. This prefix is disjoint from `acu-<tenant>_`. The configured operation ledger is shared across both modes so old operation IDs retain their receipts.
+
+The existing private Console ingress requires a local model channel, the dedicated Unix socket, and an allowlist of exact Console user and token ID pairs. Router account mapping and Console allowlist must describe the same enrolled callers. Start with a synthetic tenant whose separate target index is empty. Restore history only by regenerating embeddings from an authorized consistent snapshot. Keep the 1536-dimensional collections and the operation ledger throughout the trial.
+
+PlugMem admits at most four pilot recalls and one pilot learning operation at a time. A saturated operation is rejected before any reservation. Recall has a 3.5-second embedding deadline per operation and a two-second client deadline per embedding call. Console gives a query 1.6 seconds and a passage request 12 seconds. A disconnected client cancels local embedding HTTP work. Existing learning chat and receipt behavior continues on the existing provider routes.
+
+Queries use the `query: ` prefix and batches of at most two strings. Learning uses `passage: ` and batches of at most eight strings. Each string is capped at 2,048 characters before the model's tokenizer applies its role-specific token limit. The per-operation memo key includes the model and role. The E5 service uses normalized 384-dimensional vectors.
+
+To revert, stop pilot writes and remove the alias from the enrollment list through the managed PlugMem runtime rollout. Preserve the independent E5 collections and operation ledger. Fresh operation IDs then use the original embedding model and collections. Reconcile pilot-only writes from their completed receipts before any future migration. If the original provider returns 402, the route returns to that prior behavior.

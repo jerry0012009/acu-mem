@@ -59,7 +59,7 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
             existing_tags = frozenset(graph.tag2node)
 
     llm = get_llm()
-    embedder = get_embedder()
+    embedder = graph.embedder
 
     mem = Memory(
         goal=body.goal,

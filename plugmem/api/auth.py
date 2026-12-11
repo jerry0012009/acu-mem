@@ -5,8 +5,9 @@ import json
 import re
 from hashlib import sha256
 from hmac import compare_digest
+from time import monotonic
 
-from anyio import to_thread
+from anyio import CapacityLimiter, Event, WouldBlock, create_task_group, to_thread
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
@@ -40,6 +41,8 @@ def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
 class ACURequestMiddleware:
     def __init__(self, app):
         self.app = app
+        self.local_recalls = CapacityLimiter(4)
+        self.local_writes = CapacityLimiter(1)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith("/api/v1/"):
@@ -95,6 +98,10 @@ class ACURequestMiddleware:
         if compare_digest(config.service_key.removeprefix("sk-"), caller[3:]):
             await JSONResponse({"detail": "A distinct caller ACU Token is required"}, status_code=401)(scope, receive, send)
             return
+        local_embedding = tenant in config.local_embedding_tenants
+        if local_embedding and not (router_path or router_operation or _receipt_path.fullmatch(scope["path"])):
+            await JSONResponse({"detail": "Local embedding pilot uses Router lifecycle routes"}, status_code=404)(scope, receive, send)
+            return
         request = ACURequest(tenant=tenant, bearer=caller, router_lifecycle=router_path is not None)
         marker = current_acu_request.set(request)
         sanitized_scope = {**scope, "headers": [
@@ -124,12 +131,23 @@ class ACURequestMiddleware:
                 await response(sanitized_scope, receive, send_without_credentials)
                 return
             if router_path and scope["method"] == "POST":
-                # Bind the ledger to the account-specific internal route before
-                # forwarding to the regular ACU graph handlers.
-                await self.run_operation(
-                    sanitized_scope, receive, send_without_credentials, config, request, headers,
-                    graph_path=f"/api/v1/graphs/router/{router_path[2]}",
-                )
+                graph_path = f"/api/v1/graphs/router/{router_path[2]}"
+                if not local_embedding:
+                    await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
+                    return
+                request.embedding_role = "query" if router_path[2] == "retrieve" else "passage"
+                if request.embedding_role == "query":
+                    request.embedding_deadline = monotonic() + 3.5
+                limiter = self.local_recalls if request.embedding_role == "query" else self.local_writes
+                try:
+                    limiter.acquire_nowait()
+                except WouldBlock:
+                    await JSONResponse({"detail": "Local embedding lifecycle is busy"}, status_code=429)(sanitized_scope, receive, send_without_credentials)
+                    return
+                try:
+                    await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
+                finally:
+                    limiter.release()
                 return
             receipt = _receipt_path.fullmatch(scope["path"]) if scope["method"] == "GET" else None
             if receipt:
@@ -200,6 +218,9 @@ class ACURequestMiddleware:
         async def receive_body():
             nonlocal delivered
             if delivered:
+                if request.embedding_role:
+                    await request.disconnected.wait()
+                    return {"type": "http.disconnect"}
                 return await receive()
             delivered = True
             return {"type": "http.request", "body": raw, "more_body": False}
@@ -223,7 +244,19 @@ class ACURequestMiddleware:
 
         if graph_path:
             scope = {**scope, "path": graph_path, "raw_path": graph_path.encode("ascii")}
-        await self.app(scope, receive_body, checkpoint_response)
+        if not request.embedding_role:
+            await self.app(scope, receive_body, checkpoint_response)
+            return
+
+        async def watch_disconnect():
+            while (await receive())["type"] != "http.disconnect":
+                continue
+            request.disconnected.set()
+
+        async with create_task_group() as group:
+            group.start_soon(watch_disconnect)
+            await self.app(scope, receive_body, checkpoint_response)
+            group.cancel_scope.cancel()
 
 
 async def require_api_key(

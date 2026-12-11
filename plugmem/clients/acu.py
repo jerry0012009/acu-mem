@@ -5,17 +5,20 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial, wraps
 import json
+import math
 import re
+from time import monotonic
 from typing import Callable, ParamSpec, TypeVar
 
+import httpx
 import requests
-from anyio import get_current_task, to_thread
-from anyio.from_thread import check_cancelled
+from anyio import Event, create_task_group, fail_after, get_current_task, to_thread
+from anyio.from_thread import check_cancelled, run
 
 from plugmem.clients.acu_state import ACULedger, matches_secret
 from plugmem.clients.embedding import EmbeddingClient
 from plugmem.clients.llm import LLMClient
-from plugmem.config import ACUConfig
+from plugmem.config import ACUConfig, LOCAL_EMBEDDING_MODEL
 
 
 ACU_CHAT_READ_TIMEOUT_SECONDS = 120
@@ -38,7 +41,10 @@ class ACURequest:
     ledger: ACULedger | None = None
     step: int = 0
     router_lifecycle: bool = False
-    learning_embeddings: dict[tuple[str, str, str], tuple[float, ...]] | None = field(
+    embedding_role: str | None = None
+    embedding_deadline: float | None = None
+    disconnected: Event = field(default_factory=Event, repr=False)
+    learning_embeddings: dict[tuple[str, str, str | None, str], tuple[float, ...]] | None = field(
         default=None, init=False, repr=False,
     )
 
@@ -139,12 +145,19 @@ class ACURelay:
             raise ACUInferenceError(400, "Credentials belong in authentication headers")
         request.step += 1
         call_key = request.ledger.reserve_step((request.tenant, request.operation_id), request.step, path, wire_payload)
+        headers = {**self._headers(bearer), "Content-Type": "application/json", "Idempotency-Key": call_key}
+        url = f"{self._config.base_url}/{path}"
+        if path == "embeddings" and payload["model"] == LOCAL_EMBEDDING_MODEL:
+            remaining = timeout if request.embedding_deadline is None else min(timeout, request.embedding_deadline - monotonic())
+            try:
+                return decode(run(self._local_embedding, request, url, headers, wire_payload, remaining))
+            except (httpx.HTTPError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
+                raise ACUInferenceError(502, "Local embedding result unavailable", step=request.step) from None
         try:
             with requests.Session() as session:
                 session.trust_env = False
                 response = session.post(
-                    f"{self._config.base_url}/{path}", data=wire_payload,
-                    headers={**self._headers(bearer), "Content-Type": "application/json", "Idempotency-Key": call_key},
+                    url, data=wire_payload, headers=headers,
                     allow_redirects=False, timeout=timeout,
                 )
                 if response.status_code in (401, 402, 403, 429):
@@ -162,6 +175,35 @@ class ACURelay:
         if receipt["state"] == "completed":
             detail = "ACU settlement is confirmed and the inference result is unavailable."
         raise ACUInferenceError(502, detail, step=request.step, receipt=receipt)
+
+    async def _local_embedding(self, request, url, headers, wire_payload, remaining):
+        if remaining <= 0 or request.disconnected.is_set():
+            raise TimeoutError
+        result = None
+        async with create_task_group() as group:
+            async def stop_on_disconnect():
+                await request.disconnected.wait()
+                group.cancel_scope.cancel()
+
+            group.start_soon(stop_on_disconnect)
+            try:
+                with fail_after(remaining):
+                    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None) as client:
+                        response = await client.post(url, headers=headers, content=wire_payload)
+                    result = response
+            except (httpx.HTTPError, TimeoutError):
+                pass
+            finally:
+                group.cancel_scope.cancel()
+        if result is None:
+            raise TimeoutError
+        if result.status_code != 200:
+            status = result.status_code if result.status_code in (401, 403, 429, 503) else 502
+            raise ACUInferenceError(status, "Local embedding result unavailable", step=request.step)
+        data = result.json()
+        if not isinstance(data, dict) or matches_secret(result.content, request.bearer, self._config.service_key):
+            raise ValueError("Invalid local embedding response")
+        return data
 
 
 class ACULLMClient(LLMClient):
@@ -198,18 +240,36 @@ class ACUEmbeddingClient(EmbeddingClient):
 
     def _embed_inputs(self, texts: list[str], *, batch: bool) -> list[list[float]]:
         request = require_acu_request(for_inference=True)
-        inputs = [text[:self._max_text_len] for text in texts]
-        timeout = 120 if batch else 60
+        local = self.model == LOCAL_EMBEDDING_MODEL
+        role = request.embedding_role if local else None
+        if local and role not in ("query", "passage"):
+            raise ACUInferenceError(403, "Local embedding requires a Router lifecycle role")
+        if local:
+            if request.disconnected.is_set():
+                raise ACUInferenceError(502, "Local embedding caller disconnected")
+            inputs = [f"{role}: {text[:min(self._max_text_len, 2048)]}" for text in texts]
+            timeout, batch_limit = (2, 2) if role == "query" else (13, 8)
+        else:
+            inputs = [text[:self._max_text_len] for text in texts]
+            timeout, batch_limit = (120 if batch else 60), len(inputs)
+
+        def embed_all(pending):
+            vectors = []
+            for start in range(0, len(pending), batch_limit):
+                chunk = pending[start:start + batch_limit]
+                vectors.extend(self._embed(chunk if batch else chunk[0], count=len(chunk), timeout=timeout))
+            return vectors
+
         memo = request.learning_embeddings
         if memo is None:
-            return self._embed(inputs if batch else inputs[0], count=len(inputs), timeout=timeout)
+            return embed_all(inputs)
 
-        keys = [(self._relay.base_url, self.model, text) for text in inputs]
+        keys = [(self._relay.base_url, self.model, role, text) for text in inputs]
         vectors = {key: memo[key] for key in keys if key in memo}
         missing = list(dict.fromkeys(key for key in keys if key not in vectors))
         if missing:
-            pending = [key[2] for key in missing]
-            result = self._embed(pending if batch else pending[0], count=len(pending), timeout=timeout)
+            pending = [key[3] for key in missing]
+            result = embed_all(pending)
             for key, embedding in zip(missing, result, strict=True):
                 vector = tuple(embedding)
                 vectors[key] = vector
@@ -223,6 +283,12 @@ class ACUEmbeddingClient(EmbeddingClient):
             if [row["index"] for row in rows] == list(range(count)):
                 vectors = [row["embedding"] for row in rows]
                 if all(isinstance(vector, list) and vector for vector in vectors):
+                    if self.model == LOCAL_EMBEDDING_MODEL and (
+                        result.get("model") != self.model or any(len(vector) != 384 or not all(
+                            type(value) in (int, float) and math.isfinite(value) for value in vector
+                        ) for vector in vectors)
+                    ):
+                        raise ValueError("Invalid local embedding response")
                     return vectors
             raise ValueError("Invalid ACU embedding response")
 
