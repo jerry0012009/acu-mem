@@ -309,9 +309,13 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
         assert len(local_calls) == before_rollback
 
 
-def test_standard_e5_recall_merges_archive_without_crossing_tenants(acu_app, relay, monkeypatch, tmp_path):
+@pytest.mark.parametrize("archive_failure", [None, "lookup", "retrieve", "merge"])
+def test_standard_e5_recall_merges_archive_without_crossing_tenants(
+    acu_app, relay, monkeypatch, tmp_path, archive_failure,
+):
     import chromadb
 
+    from plugmem.api.routes import retrieval
     from plugmem.config import LOCAL_EMBEDDING_MODEL
     from plugmem.storage.chroma import ChromaStorage
 
@@ -353,6 +357,23 @@ def test_standard_e5_recall_merges_archive_without_crossing_tenants(acu_app, rel
 
     monkeypatch.setattr(httpx.AsyncClient, "post", local_provider)
     with TestClient(acu_app) as client:
+        def fail_archive(*args, **kwargs):
+            raise RuntimeError("private archive error detail")
+
+        if archive_failure == "lookup":
+            monkeypatch.setattr(retrieval, "get_e5_history_graph", fail_archive)
+        elif archive_failure == "retrieve":
+            for manager in deps._history_graph_managers.values():
+                monkeypatch.setattr(manager.get_graph("router"), "retrieve_with_trace", fail_archive)
+        elif archive_failure == "merge":
+            original_merge = retrieval._combine_recall
+
+            def fail_after_merge(*args):
+                original_merge(*args)
+                fail_archive()
+
+            monkeypatch.setattr(retrieval, "_combine_recall", fail_after_merge)
+
         for user_id, tenant, other in ((101, "one", "two"), (102, "two", "one")):
             path = f"/api/v1/internal/router/users/{user_id}/retrieve"
             caller = headers(tenant) | {"X-API-Key": router_key}
@@ -362,9 +383,18 @@ def test_standard_e5_recall_merges_archive_without_crossing_tenants(acu_app, rel
             body = recalled.json()
             semantic = body["variables"]["semantic_memory"]
             assert set(body) == {"mode", "variables", "reasoning_prompt"}
-            assert f"old record for {tenant}" in semantic and f"new record for {tenant}" in semantic
-            assert f"old record for {tenant}" in json_module.dumps(body["reasoning_prompt"])
-            assert "filtered" not in semantic and len(semantic.strip()) <= 1000
+            assert f"new record for {tenant}" in semantic
+            assert (f"old record for {tenant}" in semantic) == (archive_failure is None)
+            assert (f"old record for {tenant}" in json_module.dumps(body["reasoning_prompt"])) == (
+                archive_failure is None
+            )
+            receipt = f"/api/v1/internal/router/users/{user_id}/operations/{caller['Idempotency-Key']}"
+            assert client.get(receipt, headers=caller).json() == {"state": "completed"}
+            assert "filtered" not in semantic
+            if archive_failure is None:
+                assert len(semantic.strip()) <= 1000
+            else:
+                assert "x" * 1500 in semantic
             assert f"record for {other}" not in recalled.text
             assert client.post(path, headers=caller, json=query).json() == body
             assert client.post(path, headers=headers(tenant), json=query).status_code == 401

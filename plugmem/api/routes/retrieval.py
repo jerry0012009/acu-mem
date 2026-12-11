@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from typing import Any, Dict, Union
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,6 +20,9 @@ from plugmem.api.schemas import (
 from plugmem.clients.acu import ACUInferenceError, acu_request_worker, current_acu_request
 from plugmem.clients.llm import with_phase
 from plugmem.graph_manager import GraphManager
+
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -195,7 +199,12 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     request = current_acu_request.get()
     history_graph = None
     if request and request.router_lifecycle and graph_id == "router" and body.mode is None:
-        history_graph = get_e5_history_graph()
+        try:
+            history_graph = get_e5_history_graph()
+        except ACUInferenceError:
+            raise
+        except Exception:
+            logger.warning("Historical E5 graph lookup failed")
     if history_graph is not None:
         request.operation_embeddings = {}
     try:
@@ -231,8 +240,18 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     with with_phase("retrieve"):
         result = graph.retrieve_with_trace(**args)
         if history_graph is not None:
-            history = result if graph is history_graph else history_graph.retrieve_with_trace(**args)
-            _combine_recall(graph, result, history_graph, history)
+            try:
+                history = result if graph is history_graph else history_graph.retrieve_with_trace(**args)
+                merged = dict(result, variables=result["variables"].copy(), selected=result["selected"].copy())
+                _combine_recall(graph, merged, history_graph, history)
+            except ACUInferenceError:
+                raise
+            except Exception:
+                if graph is history_graph:
+                    raise
+                logger.warning("Historical E5 recall failed; returning live recall")
+            else:
+                result = merged
 
     messages = result.get("rendered_prompt", [])
     variables = result.get("variables", {})
