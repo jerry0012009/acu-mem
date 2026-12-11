@@ -65,13 +65,20 @@ def get_config() -> PlugMemConfig:
         llm_max_tokens=int(os.getenv("LLM_MAX_TOKENS", "4096")),
         embedding_max_text_len=int(os.getenv("EMBEDDING_MAX_TEXT_LEN", "8192")),
         acu=acu,
+        e5_history_path=os.getenv("PLUGMEM_E5_HISTORY_PATH", ""),
     )
 
 
 _llm_client: LLMClient | LLMRouter | None = None
 _embedding_client: EmbeddingClient | None = None
 _graph_manager: GraphManager | None = None
-_acu_graph_managers: dict[str, GraphManager] = {}
+_acu_graph_managers: dict[tuple[str, bool], GraphManager] = {}
+_history_graph_managers: dict[str, GraphManager] = {}
+
+
+class ArchiveLLM(LLMClient):
+    def complete(self, messages, temperature=0, top_p=1.0, max_tokens=4096):
+        raise RuntimeError("Historical memory cannot be sent to a language model")
 
 
 @lru_cache
@@ -217,6 +224,32 @@ def get_graph_manager(config: PlugMemConfig | None = None) -> GraphManager:
     return _graph_manager
 
 
+def preload_e5_history() -> None:
+    config = get_config()
+    if not config.acu or not config.e5_history_path:
+        return
+    path = Path(config.e5_history_path)
+    if not (path / "chroma.sqlite3").is_file():
+        raise RuntimeError("Historical E5 database unavailable")
+    if path.resolve() == Path(config.chroma_path).resolve():
+        raise RuntimeError("Historical E5 database must be separate from live Chroma")
+    client = chromadb.PersistentClient(path=str(path), settings=chromadb.Settings(anonymized_telemetry=False))
+    for tenant in sorted(config.acu.local_embedding_tenants):
+        storage = ChromaStorage(client=client, collection_prefix=f"acu-{tenant}_")
+        manager = GraphManager(storage, ArchiveLLM(), get_embedder(config, local_embedding=True))
+        manager.get_graph("router")
+        _history_graph_managers[tenant] = manager
+
+
+def get_e5_history_graph():
+    request = require_acu_request(for_inference=True)
+    if request.router_lifecycle and request.embedding_role == "query":
+        manager = _history_graph_managers.get(request.tenant)
+        if manager is not None:
+            return manager.get_graph("router")
+    return None
+
+
 def reset_singletons() -> None:
     """Reset cached singletons — useful for testing."""
     global _llm_client, _embedding_client, _graph_manager
@@ -224,4 +257,5 @@ def reset_singletons() -> None:
     _embedding_client = None
     _graph_manager = None
     _acu_graph_managers.clear()
+    _history_graph_managers.clear()
     get_config.cache_clear()

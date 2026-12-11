@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from typing import Any, Dict, Union
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from plugmem.api.auth import require_api_key
-from plugmem.api.dependencies import get_graph_manager, api_lock
+from plugmem.api.dependencies import get_e5_history_graph, get_graph_manager, api_lock
 from plugmem.api.schemas import (
     ConsolidateRequest,
     ConsolidateResponse,
@@ -19,6 +20,9 @@ from plugmem.api.schemas import (
 from plugmem.clients.acu import ACUInferenceError, acu_request_worker, current_acu_request
 from plugmem.clients.llm import with_phase
 from plugmem.graph_manager import GraphManager
+
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -57,6 +61,8 @@ def _write_audit(
             query_tags=audit.get("query_tags", []),
             selected_semantic_ids=audit.get("selected_semantic_ids", []),
             selected_procedural_ids=audit.get("selected_procedural_ids", []),
+            history_semantic_ids=audit.get("history_semantic_ids"),
+            history_procedural_ids=audit.get("history_procedural_ids"),
             n_messages=n_messages,
             embedding=observation_embedding,
         )
@@ -78,6 +84,8 @@ def _audit_from_trace(result: Dict[str, Any]) -> Dict[str, Any]:
         "query_tags": plan.get("query_tags", []),
         "selected_semantic_ids": selected.get("semantic_ids", []),
         "selected_procedural_ids": selected.get("procedural_ids", []),
+        "history_semantic_ids": selected.get("history_semantic_ids"),
+        "history_procedural_ids": selected.get("history_procedural_ids"),
     }
 
 router = APIRouter(prefix="/graphs", tags=["retrieval"], dependencies=[Depends(require_api_key)])
@@ -134,53 +142,127 @@ def _parse_value_funcs(body: Union[RetrieveRequest, ReasonRequest]):
     return tag_relevant, semantic_relevant, procedural_relevant, subgoal_relevant, semantic_relevant4episodic
 
 
+def _combine_recall(graph, result, history_graph, history):
+    variables = result["variables"]
+    remaining = 1000
+    for kind, heading, title, accessor in (
+        ("semantic", "Fact", "Sem", "get_semantic_memory"),
+        ("procedural", "Experience", "Proc", "get_procedural_memory"),
+    ):
+        field = f"{kind}_memory"
+        candidates = []
+        graphs = [(True, history_graph, history)]
+        if graph is not history_graph:
+            graphs.insert(0, (False, graph, result))
+        for archived, current_graph, current in graphs:
+            trace = current["trace"][kind]
+            nodes = getattr(current_graph, f"{kind}_id2node")
+            for candidate in trace.get(f"{kind}_candidates", []):
+                if candidate["selected"]:
+                    identifier = candidate[f"{kind}_id"]
+                    passage = getattr(nodes[identifier], accessor)()
+                    candidates.append((candidate["value"], archived, identifier, passage))
+        if not candidates:
+            continue
+        if kind == "procedural" and variables["semantic_memory"].strip() not in ("", "No relevant fact"):
+            remaining -= 2
+        candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+        limit = result["trace"][kind].get("k", history["trace"][kind].get("k", 0))
+        seen = set()
+        rows = []
+        live_ids = []
+        history_ids = []
+        for _, archived, identifier, passage in candidates:
+            if len(rows) >= limit or remaining <= 0:
+                break
+            if passage in seen:
+                continue
+            seen.add(passage)
+            label = f"{heading} {len(rows)} ({title} Node {identifier}): "
+            if remaining <= len(label):
+                break
+            line = label + passage + "\n"
+            if len(line) > remaining:
+                line = line[:remaining - 1] + "…"
+            remaining -= len(line)
+            rows.append(line)
+            (history_ids if archived else live_ids).append(identifier)
+        variables[field] = "".join(rows)
+        result["selected"][f"{kind}_ids"] = live_ids
+        result["selected"][f"history_{kind}_ids"] = history_ids
+    result["rendered_prompt"] = graph.render_retrieval_prompt(result["mode"], variables)
+
+
 @router.post("/{graph_id}/retrieve", response_model=RetrieveResponse)
 @acu_request_worker
 def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
     request = current_acu_request.get()
+    history_graph = None
+    if request and request.router_lifecycle and graph_id == "router" and body.mode is None:
+        try:
+            history_graph = get_e5_history_graph()
+        except ACUInferenceError:
+            raise
+        except Exception:
+            logger.warning("Historical E5 graph lookup failed")
+    if history_graph is not None:
+        request.operation_embeddings = {}
     try:
         graph = _get_graph(graph_id)
     except HTTPException:
-        if request and request.router_lifecycle:
+        if history_graph is not None:
+            graph = history_graph
+        elif request and request.router_lifecycle:
             return RetrieveResponse(mode="semantic_memory", reasoning_prompt=[], variables={})
-        raise
+        else:
+            raise
     use_planner = request is None
 
     tag_rel, sem_rel, proc_rel, sub_rel, ep_rel = _parse_value_funcs(body)
-
+    args = dict(
+        goal=body.goal,
+        subgoal=body.subgoal,
+        state=body.state,
+        observation=body.observation,
+        time=body.time,
+        task_type=body.task_type,
+        mode=body.mode,
+        min_confidence=body.min_confidence,
+        source_in=body.source_in,
+        tag_relevant=tag_rel,
+        semantic_relevant=sem_rel,
+        procedural_relevant=proc_rel,
+        subgoal_relevant=sub_rel,
+        semantic_relevant4episodic=ep_rel,
+        auto_plan=use_planner,
+        include_procedural=not use_planner and body.mode is None,
+    )
     with with_phase("retrieve"):
-        result = graph.retrieve_with_trace(
-            goal=body.goal,
-            subgoal=body.subgoal,
-            state=body.state,
-            observation=body.observation,
-            time=body.time,
-            task_type=body.task_type,
-            mode=body.mode,
-            min_confidence=body.min_confidence,
-            source_in=body.source_in,
-            tag_relevant=tag_rel,
-            semantic_relevant=sem_rel,
-            procedural_relevant=proc_rel,
-            subgoal_relevant=sub_rel,
-            semantic_relevant4episodic=ep_rel,
-            auto_plan=use_planner,
-            include_procedural=not use_planner and body.mode is None,
-        )
+        result = graph.retrieve_with_trace(**args)
+        if history_graph is not None:
+            try:
+                history = result if graph is history_graph else history_graph.retrieve_with_trace(**args)
+                merged = dict(result, variables=result["variables"].copy(), selected=result["selected"].copy())
+                _combine_recall(graph, merged, history_graph, history)
+            except ACUInferenceError:
+                raise
+            except Exception:
+                if graph is history_graph:
+                    raise
+                logger.warning("Historical E5 recall failed; returning live recall")
+            else:
+                result = merged
 
     messages = result.get("rendered_prompt", [])
     variables = result.get("variables", {})
     mode = result.get("mode", "semantic_memory")
     audit = _audit_from_trace(result)
 
-    _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
-                 observation_embedding=result.get("observation_embedding"))
+    if graph is not history_graph:
+        _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
+                     observation_embedding=result.get("observation_embedding"))
 
-    return RetrieveResponse(
-        mode=mode,
-        reasoning_prompt=messages,
-        variables=variables,
-    )
+    return RetrieveResponse(mode=mode, reasoning_prompt=messages, variables=variables)
 
 
 @router.post("/{graph_id}/reason", response_model=ReasonResponse)

@@ -55,7 +55,7 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
     router_learning = request is not None and request.router_lifecycle
     existing_tags = frozenset()
     if router_learning:
-        request.learning_embeddings = {}
+        request.operation_embeddings = {}
         with api_lock:
             existing_tags = frozenset(graph.tag2node)
 

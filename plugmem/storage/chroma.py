@@ -802,6 +802,8 @@ class ChromaStorage:
         query_tags: Optional[List[str]] = None,
         selected_semantic_ids: Optional[List[int]] = None,
         selected_procedural_ids: Optional[List[int]] = None,
+        history_semantic_ids: Optional[List[int]] = None,
+        history_procedural_ids: Optional[List[int]] = None,
         n_messages: int = 0,
         embedding: Optional[List[float]] = None,
     ) -> int:
@@ -827,6 +829,10 @@ class ChromaStorage:
         }
         if session_id is not None:
             metadata["session_id"] = session_id
+        if history_semantic_ids:
+            metadata["history_semantic_ids"] = _serialize_list(history_semantic_ids)
+        if history_procedural_ids:
+            metadata["history_procedural_ids"] = _serialize_list(history_procedural_ids)
         kwargs: Dict[str, Any] = {
             "ids": [str(recall_id)],
             "documents": [observation or ""],
