@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
 
 from plugmem.api.dependencies import get_acu_ledger, get_config
-from plugmem.clients.acu import ACURelay, ACURequest, current_acu_request, require_acu_request
+from plugmem.clients.acu import ACUInferenceError, ACURelay, ACURequest, IDLE_GRANT, current_acu_request, require_acu_request
 from plugmem.clients.acu_state import matches_secret
 from plugmem.config import PlugMemConfig
 
@@ -27,6 +27,7 @@ _receipt_path = re.compile(rf"/api/v1/acu/operations/({_uuid4})/steps/([1-9][0-9
 _router_path = re.compile(r"/api/v1/internal/router/users/([1-9][0-9]{0,17})/(retrieve|memories)")
 _router_operation_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]{{0,17}})/operations/({_uuid4})")
 _router_health = "/api/v1/internal/router/health"
+_idle_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]{{0,17}})/idle/(memories|grants|operations/({_uuid4}))")
 _max_operation_bytes = 16 * 1024 * 1024
 _learning_retry_protocol = "acu-mem-learning-retry-v1"
 _pilot_learning_interval_seconds = 60
@@ -66,6 +67,9 @@ class ACURequestMiddleware:
             return
         if config is None or scope["path"] == "/api/v1/health":
             await self.app(scope, receive, send)
+            return
+        if match := _idle_path.fullmatch(scope["path"]):
+            await self.idle(scope, receive, send, config, match)
             return
         if scope["path"].startswith("/api/v1/demo/"):
             await JSONResponse({"detail": "Demo unavailable in ACU mode"}, status_code=404)(scope, receive, send)
@@ -182,7 +186,110 @@ class ACURequestMiddleware:
             request.revoke()
             current_acu_request.reset(marker)
 
-    async def run_operation(self, scope, receive, send, config, request, headers, graph_path=None):
+    async def idle(self, scope, receive, send, config, match):
+        user, endpoint, receipt = match.groups()
+        headers = scope.get("headers", [])
+        keys = [value for name, value in headers if name == b"x-api-key"]
+        graph = "router"
+        tenant = config.router_accounts.get(user)
+
+        async def reply(code, data):
+            await JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})(scope, receive, send)
+
+        if not config.router_key or len(keys) != 1 or not compare_digest(keys[0], config.router_key.encode("ascii")):
+            await reply(401, {"detail": "A Router API key is required"})
+            return
+        if not tenant:
+            await reply(404, {"detail": "ACU Router graph unavailable"})
+            return
+        if scope["method"] != ("GET" if receipt else "POST") or scope.get("query_string"):
+            await reply(400, {"detail": "Invalid idle request"})
+            return
+        bearers = [value for name, value in headers if name == b"authorization"]
+        grants = [value.decode("ascii", errors="replace") for name, value in headers if name == b"x-acu-mem-idle-grant"]
+        bearer = _bearer_header.fullmatch(bearers[0]) if len(bearers) == 1 else None
+        if endpoint != "grants":
+            if bearers or len(grants) != 1 or not IDLE_GRANT.fullmatch(grants[0]):
+                await reply(401, {"detail": "An idle grant is required"})
+                return
+            request = ACURequest(tenant=tenant, bearer=None, idle_grant=grants[0], router_lifecycle=True)
+        else:
+            if grants or bearer is None:
+                await reply(401, {"detail": "A caller Token is required"})
+                return
+            caller = "sk-" + bearer[1][-48:].decode("ascii")
+            if compare_digest(config.service_key.removeprefix("sk-"), caller[3:]):
+                await reply(401, {"detail": "A distinct caller Token is required"})
+                return
+            request = ACURequest(tenant=tenant, bearer=caller, router_lifecycle=True)
+        credential = request.credential
+        relay = ACURelay(config)
+        marker = current_acu_request.set(request)
+
+        async def send_private(message):
+            if message["type"] == "http.response.start":
+                request.revoke()
+                message = {**message, "headers": [
+                    (name, value) for name, value in message.get("headers", []) if name != b"cache-control"
+                ] + [(b"cache-control", b"no-store")]}
+            await send(message)
+
+        try:
+            if receipt:
+                ledger = get_acu_ledger(config.state_path)
+                mac = ledger.idle_mac(config.service_key, tenant, credential)
+                state = await to_thread.run_sync(ledger.operation_status, (tenant, receipt), mac)
+                if state in ("completed", "reserved"):
+                    await reply(200, {"state": state})
+                else:
+                    await reply(404, {"detail": "ACU operation unavailable"})
+                return
+            if endpoint == "grants":
+                body = bytearray()
+                while True:
+                    message = await receive()
+                    if message["type"] == "http.disconnect":
+                        return
+                    body.extend(message.get("body", b""))
+                    if len(body) > 4096:
+                        await reply(413, {"detail": "Grant request is too large"})
+                        return
+                    if not message.get("more_body"):
+                        break
+                try:
+                    payload = json.loads(body)
+                except (ValueError, RecursionError):
+                    payload = None
+                if not isinstance(payload, dict) or payload.get("user_id") != user or payload.get("graph_id") != graph or _json_contains_secret(body, credential, config.service_key):
+                    await reply(400, {"detail": "Invalid idle grant request"})
+                    return
+                issued = await to_thread.run_sync(relay.mint_idle, credential, payload)
+                await reply(200, {"grant": issued})
+                return
+            sanitized = {**scope, "headers": [
+                (name, value) for name, value in headers
+                if name not in {b"authorization", b"x-api-key", b"idempotency-key"} and not name.startswith(b"x-acu-")
+            ]}
+            if tenant in config.local_embedding_tenants:
+                request.embedding_role = "passage"
+                try:
+                    self.local_writes.acquire_nowait()
+                except WouldBlock:
+                    await reply(429, {"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"})
+                    return
+            try:
+                await self.run_operation(sanitized, receive, send_private, config, request, headers,
+                                         graph_path=f"/api/v1/graphs/{graph}/{endpoint}", idle_scope=(user, graph))
+            finally:
+                if request.embedding_role:
+                    self.local_writes.release()
+        except ACUInferenceError as error:
+            await reply(error.status, {"detail": str(error)})
+        finally:
+            request.revoke()
+            current_acu_request.reset(marker)
+
+    async def run_operation(self, scope, receive, send, config, request, headers, graph_path=None, idle_scope=None):
         ids = [value.decode("ascii", errors="replace") for name, value in headers if name == b"idempotency-key"]
         if len(ids) != 1 or not re.fullmatch(_uuid4, ids[0]) or scope.get("query_string"):
             await JSONResponse({"detail": "Use one lowercase UUIDv4 Idempotency-Key and no query string"},
@@ -200,7 +307,7 @@ class ACURequestMiddleware:
             if not message.get("more_body"):
                 break
         raw = bytes(body)
-        bearer = request.bearer
+        bearer = request.credential
         if _json_contains_secret(raw, bearer, config.service_key) or (
             graph_path and _json_contains_secret(raw, bearer, config.router_key)
         ):
@@ -209,8 +316,13 @@ class ACURequestMiddleware:
         ledger = get_acu_ledger(config.state_path)
         operation = (request.tenant, ids[0])
         request_hash = sha256(b"POST\n" + scope["path"].encode("utf-8") + b"\n" + raw).digest()
-        caller_mac = ledger.caller_mac(config.service_key, request.tenant, bearer)
-        pilot_learning = request.embedding_role == "passage"
+        if idle_scope:
+            user, graph = idle_scope
+            await to_thread.run_sync(ACURelay(config).validate_idle, bearer, {
+                "user_id": user, "graph_id": graph, "operation_id": ids[0], "payload_sha256": sha256(raw).hexdigest(),
+            })
+        caller_mac = (ledger.idle_mac if idle_scope else ledger.caller_mac)(config.service_key, request.tenant, bearer)
+        pilot_learning = request.embedding_role == "passage" and not idle_scope
         if request.embedding_role:
             existing = await to_thread.run_sync(ledger.operation_status, operation, caller_mac)
             if existing != "completed":

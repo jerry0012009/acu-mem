@@ -22,6 +22,7 @@ from plugmem.config import ACUConfig, LOCAL_EMBEDDING_MODEL
 
 
 ACU_CHAT_READ_TIMEOUT_SECONDS = 120
+IDLE_GRANT = re.compile(r"ig1\.[A-Za-z0-9_.-]{16,2030}")
 _OPERATION_EMBEDDING_LIMIT = 256
 
 
@@ -46,15 +47,21 @@ class ACURequest:
     graph_write_started: bool = False
     retryable_step: int | None = None
     disconnected: Event = field(default_factory=Event, repr=False)
+    idle_grant: str | None = field(default=None, repr=False)
     learning_embeddings: dict[tuple[str, str, str | None, str], tuple[float, ...]] | None = field(
         default=None, init=False, repr=False,
     )
 
     def revoke(self) -> None:
         self.bearer = None
+        self.idle_grant = None
         if self.learning_embeddings is not None:
             self.learning_embeddings.clear()
             self.learning_embeddings = None
+
+    @property
+    def credential(self) -> str | None:
+        return self.idle_grant or self.bearer
 
 
 current_acu_request: ContextVar[ACURequest | None] = ContextVar("current_acu_request", default=None)
@@ -65,7 +72,7 @@ _Result = TypeVar("_Result")
 
 def require_acu_request(*, for_inference: bool = False) -> ACURequest:
     request = current_acu_request.get()
-    if request is None or request.bearer is None:
+    if request is None or request.credential is None:
         raise ACUInferenceError(401, "An active caller ACU credential is required")
     try:
         task_id = get_current_task().id
@@ -113,12 +120,48 @@ class ACURelay:
             "X-ACU-Mem-Service-Key": self._config.service_key,
         }
 
-    def receipt(self, bearer: str, call_key: str) -> dict:
+    def _idle_headers(self, grant: str, operation: str, step: int) -> dict[str, str]:
+        return {
+            "X-ACU-Mem-Service-Key": self._config.service_key,
+            "X-ACU-Mem-Idle-Grant": grant,
+            "X-ACU-Mem-Operation-ID": operation,
+            "X-ACU-Mem-Step": str(step),
+        }
+
+    def _grant_request(self, path: str, headers: dict, payload: dict):
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                return session.post(f"{self.base_url}/{path}", headers=headers, json=payload,
+                                    allow_redirects=False, timeout=4)
+        except requests.RequestException:
+            raise ACUInferenceError(503, "Idle authorization is unavailable") from None
+
+    def mint_idle(self, bearer: str, payload: dict) -> str:
+        response = self._grant_request("idle-grants", self._headers(bearer), payload)
+        if response.status_code == 200:
+            try:
+                grant = response.json()["grant"]
+                if isinstance(grant, str) and IDLE_GRANT.fullmatch(grant):
+                    return grant
+            except (ValueError, TypeError, KeyError):
+                pass
+        raise ACUInferenceError(403, "Idle authorization denied")
+
+    def validate_idle(self, grant: str, payload: dict) -> None:
+        response = self._grant_request("idle-grants/validate", {
+            "X-ACU-Mem-Service-Key": self._config.service_key, "X-ACU-Mem-Idle-Grant": grant,
+        }, payload)
+        if response.status_code != 204:
+            raise ACUInferenceError(403, "Idle authorization denied")
+
+    def receipt(self, credential: str, call_key: str, operation: str | None = None, step: int = 0) -> dict:
+        headers = self._idle_headers(credential, operation, step) if operation else self._headers(credential)
         try:
             with requests.Session() as session:
                 session.trust_env = False
                 response = session.get(
-                    f"{self._config.base_url}/model-calls/{call_key}", headers=self._headers(bearer),
+                    f"{self._config.base_url}/model-calls/{call_key}", headers=headers,
                     allow_redirects=False, timeout=5,
                 )
                 if response.status_code == 200:
@@ -129,7 +172,7 @@ class ACURelay:
                         if (
                             isinstance(request_id, str)
                             and re.fullmatch(r"acu-mem-[A-Za-z0-9_-]{1,100}", request_id)
-                            and not matches_secret(request_id.encode("ascii"), bearer, self._config.service_key)
+                            and not matches_secret(request_id.encode("ascii"), credential, self._config.service_key)
                             and state in ("unknown", "pending", "completed")
                         ):
                             return {"state": state, "request_id": request_id, "result_available": False}
@@ -139,31 +182,37 @@ class ACURelay:
 
     def post(self, path: str, payload: dict, timeout: int, decode: Callable[[dict], _Result]) -> _Result:
         request = require_acu_request(for_inference=True)
-        bearer = request.bearer
-        if bearer is None or request.operation_id is None or request.ledger is None:
+        credential = request.credential
+        if credential is None or request.operation_id is None or request.ledger is None:
             raise ACUInferenceError(409, "An active ACU operation reservation is required")
         wire_payload = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if matches_secret(wire_payload, bearer, self._config.service_key):
+        if matches_secret(wire_payload, credential, self._config.service_key):
             raise ACUInferenceError(400, "Credentials belong in authentication headers")
         request.step += 1
         scope = (request.tenant, request.operation_id)
-        pilot_learning = request.embedding_role == "passage"
-        if pilot_learning:
+        idle = request.idle_grant is not None
+        if idle and request.step > 32:
+            raise ACUInferenceError(429, "Idle operation step limit reached")
+        local_learning = request.embedding_role == "passage"
+        pilot_learning = local_learning and not idle
+        if local_learning:
             if request.disconnected.is_set():
                 raise ACUInferenceError(502, "Local learning caller disconnected")
             if request.graph_write_started:
                 raise ACUInferenceError(502, "Local learning cannot start inference after graph writes")
             if request.step > 256:
                 raise ACUInferenceError(413, "Local learning exceeded its model step limit")
+        if pilot_learning:
             call_key, cached, physical_step = request.ledger.reserve_pilot_step(scope, request.step, path, wire_payload)
             if cached is not None:
                 return json.loads(cached)
             if call_key is None:
                 raise ACUInferenceError(409, "ACU model step cannot safely resume")
         else:
-            call_key = request.ledger.reserve_step(scope, request.step, path, wire_payload)
+            call_key = request.ledger.reserve_step(scope, request.step, path, wire_payload, idle=idle)
             physical_step = request.step
-        headers = {**self._headers(bearer), "Content-Type": "application/json", "Idempotency-Key": call_key}
+        auth = self._idle_headers(credential, request.operation_id, physical_step) if idle else self._headers(credential)
+        headers = {**auth, "Content-Type": "application/json", "Idempotency-Key": call_key}
         url = f"{self._config.base_url}/{path}"
         if path == "embeddings" and payload["model"] == LOCAL_EMBEDDING_MODEL:
             remaining = timeout if request.embedding_deadline is None else min(timeout, request.embedding_deadline - monotonic())
@@ -182,7 +231,7 @@ class ACURelay:
         try:
             with requests.Session() as session:
                 session.trust_env = False
-                if pilot_learning and request.disconnected.is_set():
+                if local_learning and request.disconnected.is_set():
                     raise ACUInferenceError(502, "Local learning caller disconnected")
                 response = session.post(
                     url, data=wire_payload, headers=headers,
@@ -193,7 +242,7 @@ class ACURelay:
                 if response.status_code == 200:
                     result = response.json()
                     if isinstance(result, dict) and not matches_secret(
-                        json.dumps(result, ensure_ascii=False).encode("utf-8"), bearer, self._config.service_key,
+                        json.dumps(result, ensure_ascii=False).encode("utf-8"), credential, self._config.service_key,
                     ):
                         decoded = decode(result)
                         if pilot_learning:
@@ -204,7 +253,7 @@ class ACURelay:
                         return decoded
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
             pass
-        receipt = self.receipt(bearer, call_key)
+        receipt = self.receipt(credential, call_key, request.operation_id if idle else None, physical_step)
         detail = "ACU inference result unavailable. Billing outcome is unknown or pending."
         if receipt["state"] == "completed":
             detail = "ACU settlement is confirmed and the inference result is unavailable."
@@ -232,10 +281,10 @@ class ACURelay:
         if result is None:
             raise TimeoutError
         if result.status_code != 200:
-            status = result.status_code if result.status_code in (401, 403, 429, 503, 504) else 502
+            status = result.status_code if result.status_code in (401, 402, 403, 429, 503, 504) else 502
             raise ACUInferenceError(status, "Local embedding result unavailable", step=request.step)
         data = result.json()
-        if not isinstance(data, dict) or matches_secret(result.content, request.bearer, self._config.service_key):
+        if not isinstance(data, dict) or matches_secret(result.content, request.credential, self._config.service_key):
             raise ValueError("Invalid local embedding response")
         return data
 

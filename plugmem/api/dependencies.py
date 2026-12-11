@@ -204,13 +204,15 @@ def get_graph_manager(config: PlugMemConfig | None = None) -> GraphManager:
     global _graph_manager
     cfg = config or get_config()
     if cfg.acu:
-        tenant = require_acu_request().tenant
+        request = require_acu_request()
+        tenant = request.tenant
         local_embedding = tenant in cfg.acu.local_embedding_tenants
+        scope = (tenant, local_embedding)
         with _manager_lock:
-            if tenant not in _acu_graph_managers:
+            if scope not in _acu_graph_managers:
                 prefix = f"acu-e5u8-761b726d-{tenant}_" if local_embedding else f"acu-{tenant}_"
-                _acu_graph_managers[tenant] = _build_graph_manager(cfg, collection_prefix=prefix, local_embedding=local_embedding)
-            return _acu_graph_managers[tenant]
+                _acu_graph_managers[scope] = _build_graph_manager(cfg, collection_prefix=prefix, local_embedding=local_embedding)
+            return _acu_graph_managers[scope]
     if _graph_manager is None:
         _graph_manager = _build_graph_manager(cfg)
     return _graph_manager

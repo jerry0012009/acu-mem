@@ -134,9 +134,9 @@ http {{
             (work / "locations.conf").write_text(vhost.read_text().replace(":18762", f":{upstream_port}"))
             subprocess.run([*command, "-t"], check=True, capture_output=True)
 
-        def patch(reverse=False):
+        def patch(reverse=False, source=PATCH):
             subprocess.run(["patch", "--batch", "--fuzz=0", "--reverse" if reverse else "--forward",
-                            str(vhost), str(PATCH)], check=True, capture_output=True)
+                            str(vhost), str(source)], check=True, capture_output=True)
 
         install()
         process = subprocess.Popen([*command, "-g", "daemon off;"])
@@ -215,6 +215,23 @@ http {{
         assert checkpoint.headers["Cache-Control"] == "no-store"
         assert save_memory().json() == saved.json()
         assert len(calls) == model_calls
+        idle_patch = PATCH.with_name("acu-api-direct-idle-learning.patch")
+        idle_base = f"{root}/users/101/idle"
+        idle_receipt = f"{idle_base}/operations/{operation}"
+        patch(source=idle_patch)
+        install()
+        subprocess.run([*command, "-s", "reload"], check=True, capture_output=True)
+        deadline = time.monotonic() + 5
+        while request("GET", idle_receipt, {}).status_code != 401 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert request("GET", idle_receipt, {}).status_code == 401
+        assert request("GET", idle_receipt + "?extra=1", {}).status_code == 404
+        assert request("POST", idle_receipt, {}).status_code == 405
+        assert request("POST", f"{idle_base}/grants", {}, json={}).status_code == 401
+        assert request("POST", f"{idle_base}/memories", {}, json={}).status_code == 401
+        assert request("POST", f"{idle_base}/grant", {}, json={}).status_code == 404
+        assert len(calls) == model_calls
+        patch(reverse=True, source=idle_patch)
         existing_routes()
         model_calls = len(calls)
 
