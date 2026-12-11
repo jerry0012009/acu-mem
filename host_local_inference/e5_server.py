@@ -57,9 +57,9 @@ class Model:
 
 
 def under_pressure():
-    for resource, kind, maximum in (("cpu", "some", 35), ("memory", "full", 2), ("io", "full", 5)):
+    for resource, maximum in (("memory", 2), ("io", 5)):
         with Path("/proc/pressure", resource).open() as source:
-            line = next(line for line in source if line.startswith(kind + " "))
+            line = next(line for line in source if line.startswith("full "))
         if float(line.split()[1].split("=")[1]) > maximum:
             return True
     with Path("/proc/meminfo").open() as source:
