@@ -244,6 +244,18 @@ class ExtractRequest(BaseModel):
     candidates: List[CandidateInput] = Field(default_factory=list)
 
 
+class RouterPromotionCandidate(CandidateInput):
+    window: str = Field(min_length=1, max_length=4096)
+    model_config = {"extra": "forbid"}
+
+
+class RouterPromotionRequest(BaseModel):
+    mode: Literal["promotion"]
+    session_id: str = Field(min_length=1)
+    candidates: List[RouterPromotionCandidate]
+    model_config = {"extra": "forbid"}
+
+
 class ExtractedMemory(BaseModel):
     type: Literal["semantic", "procedural"]
     semantic_memory: Optional[str] = None

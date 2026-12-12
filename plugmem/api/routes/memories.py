@@ -7,10 +7,17 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from plugmem.api.auth import require_api_key
 from plugmem.api.dependencies import api_lock, get_embedder, get_graph_manager, get_llm
-from plugmem.api.schemas import MemoryInsertRequest, MemoryInsertResponse
+from plugmem.api.routes.extract import extract_candidates
+from plugmem.api.schemas import (
+    MemoryInsertRequest,
+    MemoryInsertResponse,
+    ProceduralMemoryInput,
+    RouterPromotionRequest,
+    SemanticMemoryInput,
+)
 from plugmem.clients.acu import ACUInferenceError, acu_request_worker, current_acu_request
+from plugmem.core.batch_embedding import embed_structured
 from plugmem.core.memory import Memory
-from plugmem.core.trajectory import SHORT_TRAJECTORY_LINKS, WINDOW_CHARS, embed_trajectory, structure_trajectory
 from plugmem.inference.retrieving import get_new_subgoal
 from plugmem.graph_manager import GraphManager
 
@@ -25,24 +32,43 @@ def _manager() -> GraphManager:
 @router.post("/{graph_id}/memories", response_model=MemoryInsertResponse)
 @acu_request_worker
 def insert_memories(graph_id: str, body: MemoryInsertRequest) -> MemoryInsertResponse:
-    gm = _manager()
-
-    request = current_acu_request.get()
-    if request and request.router_lifecycle and body.mode != "trajectory":
-        raise HTTPException(status_code=422, detail="Router learning requires a trajectory")
     with api_lock:
         try:
-            graph = gm.get_graph(graph_id)
+            graph = _manager().get_graph(graph_id)
         except KeyError:
-            if not request or not request.router_lifecycle:
-                raise HTTPException(status_code=404, detail=f"Graph '{graph_id}' not found") from None
-            gm.create_graph(graph_id)
-            graph = gm.get_graph(graph_id)
+            raise HTTPException(status_code=404, detail=f"Graph '{graph_id}' not found") from None
 
     if body.mode == "trajectory":
         return _insert_trajectory(graph, body)
     else:
         return _insert_structured(graph, body)
+
+
+@router.post("/router/promotion", response_model=MemoryInsertResponse, include_in_schema=False)
+@acu_request_worker
+def promote_router_memories(body: RouterPromotionRequest) -> MemoryInsertResponse:
+    request = current_acu_request.get()
+    if not request or not request.router_lifecycle:
+        raise HTTPException(status_code=404, detail="Not found")
+    extracted = extract_candidates(body.candidates).memories
+    if not extracted:
+        return MemoryInsertResponse()
+
+    structured = MemoryInsertRequest(
+        mode="structured",
+        session_id=body.session_id,
+        semantic=[SemanticMemoryInput(**item.model_dump()) for item in extracted if item.type == "semantic"],
+        procedural=[ProceduralMemoryInput(**item.model_dump()) for item in extracted if item.type == "procedural"],
+    )
+    request.operation_embeddings = {}
+    gm = _manager()
+    with api_lock:
+        try:
+            graph = gm.get_graph("router")
+        except KeyError:
+            gm.create_graph("router")
+            graph = gm.get_graph("router")
+    return _insert_structured(graph, structured, promotion=True)
 
 
 def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse:
@@ -51,68 +77,25 @@ def _insert_trajectory(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
     if not body.steps:
         raise HTTPException(status_code=422, detail="'steps' is required for trajectory mode")
 
-    request = current_acu_request.get()
-    router_learning = request is not None and request.router_lifecycle
-    existing_tags = frozenset()
-    if router_learning:
-        request.operation_embeddings = {}
-        with api_lock:
-            existing_tags = frozenset(graph.tag2node)
-
-    llm = get_llm()
-    embedder = graph.embedder
-
     mem = Memory(
         goal=body.goal,
         observation=body.steps[0].observation,
-        llm=llm,
-        embedder=embedder,
+        llm=get_llm(),
+        embedder=graph.embedder,
         time=graph.semantic_time,
         session_id=body.session_id,
-        existing_tags=existing_tags,
     )
-    if router_learning and (
-        len(body.steps) > SHORT_TRAJECTORY_LINKS
-        or sum(len(step.action) + len(step.observation) for step in body.steps) > WINDOW_CHARS
-    ):
-        structure_trajectory(mem, [(step.action, step.observation) for step in body.steps])
-    else:
-        for step in body.steps:
-            mem.append(action_t0=step.action, observation_t1=step.observation)
-        if router_learning and body.steps[-1].observation:
-            # In PlugMem a step's observation follows its action. The terminal
-            # observation needs one last link to become an episodic observation.
-            mem.append(action_t0="", observation_t1="")
-        mem.close()
-        if router_learning:
-            for kind in ("semantic", "procedural"):
-                for item in mem.memory[kind]:
-                    item.setdefault("confidence", 0.6)
-    if request and request.embedding_role == "passage":
-        if "episodic" not in mem.memory_embedding:
-            embed_trajectory(mem)
-        existing_subgoals = set(graph.subgoal2node)
-        for item, vectors in zip(mem.memory["procedural"], mem.memory_embedding["procedural"], strict=True):
-            if not item.get("procedural_memory"):
-                continue
-            subgoal = item["subgoal"]
-            if subgoal in existing_subgoals:
-                merged = get_new_subgoal(graph.consolidation_llm, subgoal, subgoal,
-                                         prompts=graph.prompts, graph_id=graph.graph_id)
-                vectors["subgoal"] = embedder.embed(merged)
-            existing_subgoals.add(subgoal)
+    for step in body.steps:
+        mem.append(action_t0=step.action, observation_t1=step.observation)
+    mem.close()
     with api_lock:
-        if request and request.embedding_role == "passage":
-            if request.disconnected.is_set():
-                raise ACUInferenceError(502, "Local embedding caller disconnected")
-            request.graph_write_started = True
         graph.insert(mem)
         stats = graph.storage.get_graph_stats(graph.graph_id)
     return MemoryInsertResponse(status="ok", stats=stats)
 
 
-def _insert_structured(graph, body: MemoryInsertRequest) -> MemoryInsertResponse:
-    embedder = get_embedder()
+def _insert_structured(graph, body: MemoryInsertRequest, *, promotion: bool = False) -> MemoryInsertResponse:
+    embedder = graph.embedder if promotion else get_embedder()
 
     # Build a Memory-like object with pre-structured data
     mem = Memory.__new__(Memory)
@@ -155,6 +138,8 @@ def _insert_structured(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
                 "source": sem.source,
                 "confidence": sem.confidence,
             })
+            if promotion:
+                continue
             # Use pre-computed embeddings if provided, otherwise fall back to embedder
             sem_emb = sem.embedding if sem.embedding is not None else embedder.embed(sem.semantic_memory)
             if sem.tag_embeddings is not None and len(sem.tag_embeddings) == len(sem.tags):
@@ -177,11 +162,33 @@ def _insert_structured(graph, body: MemoryInsertRequest) -> MemoryInsertResponse
                 "source": proc.source,
                 "confidence": proc.confidence,
             })
+            if promotion:
+                continue
             # Use pre-computed embedding if provided, otherwise fall back to embedder
             subgoal_emb = proc.subgoal_embedding if proc.subgoal_embedding is not None else embedder.embed(proc.subgoal)
             mem.memory_embedding["procedural"].append({
                 "subgoal": subgoal_emb,
             })
+
+    if promotion:
+        with api_lock:
+            mem.existing_tags = frozenset(graph.tag2node)
+            existing_subgoals = set(graph.subgoal2node)
+        embed_structured(mem)
+        for item, vectors in zip(mem.memory["procedural"], mem.memory_embedding["procedural"], strict=True):
+            subgoal = item["subgoal"]
+            if subgoal in existing_subgoals:
+                merged = get_new_subgoal(graph.consolidation_llm, subgoal, subgoal,
+                                         prompts=graph.prompts, graph_id=graph.graph_id)
+                vectors["subgoal"] = embedder.embed(merged)
+            existing_subgoals.add(subgoal)
+        request = current_acu_request.get()
+        with api_lock:
+            if request.disconnected.is_set():
+                raise ACUInferenceError(502, "Local embedding caller disconnected")
+            request.graph_write_started = True
+            graph.insert(mem)
+            return MemoryInsertResponse(stats=graph.storage.get_graph_stats(graph.graph_id))
 
     # Apply insertion duplicate-detection thresholds if provided
     if body.tag_equal_threshold is not None:

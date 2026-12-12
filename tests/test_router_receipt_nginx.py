@@ -178,9 +178,8 @@ http {{
             assert request("POST", f"{root}/users/101/retrieve", auth | {"Idempotency-Key": str(uuid4())},
                            json=query).status_code == 200
         def save_memory():
-            memory = {"mode": "trajectory", "goal": "Record package manager preferences", "steps": [
-                {"observation": "Use pnpm for the fixture project", "action": ""},
-                {"observation": "The installation succeeded", "action": "Install with pnpm"},
+            memory = {"mode": "promotion", "session_id": "fixture", "candidates": [
+                {"kind": "correction", "window": "Actually, use pnpm for the fixture project"},
             ]}
             return request("POST", f"{root}/users/101/memories", auth | {"Idempotency-Key": operation}, json=memory)
 

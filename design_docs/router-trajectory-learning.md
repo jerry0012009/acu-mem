@@ -1,5 +1,7 @@
 # Router trajectory learning
 
+This document records the historical trajectory implementation. See [Router promotion learning](router-promotion-learning.md) for the current private contract.
+
 Router owns the compact and delivery boundaries. It claims the eligible event IDs before compact and excludes those claimed IDs from later delivery, even while the original operation is pending. PlugMem receives only that claim's ordered action/observation links plus the original goal as context. It does not fetch prior session history or create another operation. An observation in a link follows that link's action (the initial observation has an empty action).
 
 For Router claims with more than eight links or 16,000 characters of link text, PlugMem uses the existing promotion JSON extractor on chronological windows instead of modeling each link's subgoal, reward, state, and facts. Short trajectories within both limits and non-Router API clients keep their existing behavior. Windows group whole links up to the character budget; a larger link uses overlapping continuations instead of dropping its tail. The extractor sees short corrections, tool calls/results, and assistant deliveries as evidence. It emits at most four durable memories per window, and exact repeat statements are embedded only once per claim. Original nonempty links are persisted as episodic evidence, whether or not any reusable memory is extracted.
