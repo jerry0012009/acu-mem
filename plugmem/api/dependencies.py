@@ -236,6 +236,8 @@ def preload_e5_history() -> None:
     client = chromadb.PersistentClient(path=str(path), settings=chromadb.Settings(anonymized_telemetry=False))
     for tenant in sorted(config.acu.local_embedding_tenants):
         storage = ChromaStorage(client=client, collection_prefix=f"acu-{tenant}_")
+        if "router" not in storage.list_graphs():
+            continue
         manager = GraphManager(storage, ArchiveLLM(), get_embedder(config, local_embedding=True))
         manager.get_graph("router")
         _history_graph_managers[tenant] = manager
