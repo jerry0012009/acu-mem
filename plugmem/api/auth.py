@@ -12,8 +12,10 @@ from anyio import CapacityLimiter, Event, WouldBlock, create_task_group, to_thre
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import APIKeyHeader
+from pydantic import ValidationError
 
 from plugmem.api.dependencies import get_acu_ledger, get_config
+from plugmem.api.schemas import RouterPromotionRequest
 from plugmem.clients.acu import ACUInferenceError, ACURelay, ACURequest, IDLE_GRANT, current_acu_request, require_acu_request
 from plugmem.clients.acu_state import matches_secret
 from plugmem.config import PlugMemConfig
@@ -143,26 +145,24 @@ class ACURequestMiddleware:
                 await response(sanitized_scope, receive, send_without_credentials)
                 return
             if router_path and scope["method"] == "POST":
-                graph_path = f"/api/v1/graphs/router/{router_path[2]}"
+                graph_path = "/api/v1/graphs/router/" + ("promotion" if router_path[2] == "memories" else "retrieve")
                 if not local_embedding:
                     await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
                     return
                 request.embedding_role = "query" if router_path[2] == "retrieve" else "passage"
-                if request.embedding_role == "query":
-                    request.embedding_deadline = monotonic() + 3.5
-                limiter = self.local_recalls if request.embedding_role == "query" else self.local_writes
+                if request.embedding_role == "passage":
+                    await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
+                    return
+                request.embedding_deadline = monotonic() + 3.5
                 try:
-                    limiter.acquire_nowait()
+                    self.local_recalls.acquire_nowait()
                 except WouldBlock:
-                    detail = {"detail": "Local embedding lifecycle is busy"}
-                    if request.embedding_role == "passage":
-                        detail["code"] = "acu_mem_learning_busy"
-                    await JSONResponse(detail, status_code=429)(sanitized_scope, receive, send_without_credentials)
+                    await JSONResponse({"detail": "Local embedding lifecycle is busy"}, status_code=429)(sanitized_scope, receive, send_without_credentials)
                     return
                 try:
                     await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
                 finally:
-                    limiter.release()
+                    self.local_recalls.release()
                 return
             receipt = _receipt_path.fullmatch(scope["path"]) if scope["method"] == "GET" else None
             if receipt:
@@ -271,17 +271,8 @@ class ACURequestMiddleware:
             ]}
             if tenant in config.local_embedding_tenants:
                 request.embedding_role = "passage"
-                try:
-                    self.local_writes.acquire_nowait()
-                except WouldBlock:
-                    await reply(429, {"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"})
-                    return
-            try:
-                await self.run_operation(sanitized, receive, send_private, config, request, headers,
-                                         graph_path=f"/api/v1/graphs/{graph}/{endpoint}", idle_scope=(user, graph))
-            finally:
-                if request.embedding_role:
-                    self.local_writes.release()
+            await self.run_operation(sanitized, receive, send_private, config, request, headers,
+                                     graph_path=f"/api/v1/graphs/{graph}/promotion", idle_scope=(user, graph))
         except ACUInferenceError as error:
             await reply(error.status, {"detail": str(error)})
         finally:
@@ -312,16 +303,40 @@ class ACURequestMiddleware:
         ):
             await JSONResponse({"detail": "Credentials belong in authentication headers"}, status_code=400)(scope, receive, send)
             return
+        local_write = False
+        if graph_path == "/api/v1/graphs/router/promotion":
+            try:
+                promotion = RouterPromotionRequest.model_validate_json(raw)
+            except ValidationError:
+                await JSONResponse({"detail": "Invalid Router promotion request"}, status_code=422)(scope, receive, send)
+                return
+            local_write = bool(promotion.candidates) and request.embedding_role == "passage"
+        if local_write:
+            try:
+                self.local_writes.acquire_nowait()
+            except WouldBlock:
+                await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
+                                   status_code=429)(scope, receive, send)
+                return
+        try:
+            await self.run_reserved_operation(scope, receive, send, config, request, graph_path, idle_scope,
+                                              ids[0], raw, bearer, local_write)
+        finally:
+            if local_write:
+                self.local_writes.release()
+
+    async def run_reserved_operation(self, scope, receive, send, config, request, graph_path, idle_scope,
+                                     operation_id, raw, bearer, local_write):
         ledger = get_acu_ledger(config.state_path)
-        operation = (request.tenant, ids[0])
+        operation = (request.tenant, operation_id)
         request_hash = sha256(b"POST\n" + scope["path"].encode("utf-8") + b"\n" + raw).digest()
         if idle_scope:
             user, graph = idle_scope
             await to_thread.run_sync(ACURelay(config).validate_idle, bearer, {
-                "user_id": user, "graph_id": graph, "operation_id": ids[0], "payload_sha256": sha256(raw).hexdigest(),
+                "user_id": user, "graph_id": graph, "operation_id": operation_id, "payload_sha256": sha256(raw).hexdigest(),
             })
         caller_mac = (ledger.idle_mac if idle_scope else ledger.caller_mac)(config.service_key, request.tenant, bearer)
-        pilot_learning = request.embedding_role == "passage" and not idle_scope
+        pilot_learning = local_write and not idle_scope
         if pilot_learning:
             existing = await to_thread.run_sync(ledger.operation_status, operation, caller_mac)
             if existing is None:
@@ -344,7 +359,7 @@ class ACURequestMiddleware:
             return
 
         request.ledger = ledger
-        request.operation_id = ids[0]
+        request.operation_id = operation_id
         delivered = False
         response_start = None
 

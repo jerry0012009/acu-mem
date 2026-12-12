@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends
 
 from plugmem.api.auth import require_api_key
 from plugmem.api.dependencies import get_llm
-from plugmem.api.schemas import ExtractRequest, ExtractResponse, ExtractedMemory
+from plugmem.api.schemas import CandidateInput, ExtractRequest, ExtractResponse, ExtractedMemory
 from plugmem.clients.acu import acu_request_worker
 from plugmem.inference.promotion import extract_coding_memories
 
@@ -26,12 +26,16 @@ router = APIRouter(tags=["extract"], dependencies=[Depends(require_api_key)])
 @router.post("/extract", response_model=ExtractResponse)
 @acu_request_worker
 def extract(body: ExtractRequest) -> ExtractResponse:
-    if not body.candidates:
+    return extract_candidates(body.candidates)
+
+
+def extract_candidates(candidates: list[CandidateInput]) -> ExtractResponse:
+    if not candidates:
         return ExtractResponse(memories=[])
 
-    candidates = [{"kind": c.kind, "window": c.window} for c in body.candidates]
+    windows = [{"kind": candidate.kind, "window": candidate.window} for candidate in candidates]
     llm = get_llm()
-    raw = extract_coding_memories(llm, candidates)
+    raw = extract_coding_memories(llm, windows)
 
     memories = []
     for m in raw:

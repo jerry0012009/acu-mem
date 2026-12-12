@@ -30,6 +30,25 @@ SERVICE_KEY = "synthetic-private-service-key-fixture"
 PRIVATE_BASE = "https://new-api.invalid/internal/services/acu-mem/v1"
 
 
+def promotion(session_id, *windows):
+    return {"mode": "promotion", "session_id": session_id, "candidates": list(windows)}
+
+
+def correction(window):
+    return {"kind": "correction", "window": window}
+
+
+def semantic(text, *tags):
+    return {"type": "semantic", "semantic_memory": text, "tags": list(tags),
+            "source": "correction", "confidence": 0.9}
+
+
+def set_extraction(response, *memories):
+    response._content = json_module.dumps({"choices": [{"message": {
+        "content": json_module.dumps(memories),
+    }}]}).encode()
+
+
 def headers(tenant: str, operation_id=None) -> dict[str, str]:
     return {"X-API-Key": TENANT_KEYS[tenant], "Authorization": f"Bearer {CALLER_TOKENS[tenant]}",
             "Idempotency-Key": operation_id or str(uuid4())}
@@ -154,7 +173,7 @@ def test_chat_waits_for_router_recovery_with_one_original_model_step(acu_app, re
     assert len(attempts) == len(relay) == 1
 
 
-def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay, monkeypatch, tmp_path):
+def test_router_promotion_and_recall_are_isolated_and_idempotent(acu_app, relay, monkeypatch, tmp_path):
     router_key = "synthetic-router-lifecycle-key-fixture"
     accounts = tmp_path / "accounts.json"
     accounts.write_text('{"101":"one","102":"two"}')
@@ -173,18 +192,13 @@ def test_router_trajectory_and_recall_are_isolated_and_idempotent(acu_app, relay
         response = original_post(session, url, **kwargs)
         if url.endswith("/chat/completions"):
             user_context = json_module.loads(kwargs["data"])["messages"][-1]["content"]
-            if "请记住以后这个项目统一使用 pnpm" in user_context and "### Facts" in user_context:
-                response._content = json_module.dumps({"choices": [{"message": {
-                    "content": "### Facts\n**Statement:** 这个项目统一使用 pnpm\n**Tags:** package manager\n"
-                }}]}).encode()
+            if "Use pnpm for this fixture" in user_context:
+                set_extraction(response, semantic("这个项目统一使用 pnpm", "package manager"))
         return response
 
     monkeypatch.setattr(requests.Session, "post", provider)
     base = "/api/v1/internal/router/users"
-    lesson = {"mode": "trajectory", "goal": "建立项目约定", "session_id": "fixture-session", "steps": [
-        {"observation": "请记住以后这个项目统一使用 pnpm", "action": ""},
-        {"observation": "测试已通过", "action": "已改用 pnpm"},
-    ]}
+    lesson = promotion("fixture-session", correction("Use pnpm for this fixture"))
     query = {"observation": "这个项目应该统一用哪个工具安装依赖？", "min_confidence": 0.6}
 
     with TestClient(acu_app) as client:
@@ -244,9 +258,7 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
     def legacy_provider(session, url, **kwargs):
         response = original_chat(session, url, **kwargs)
         if url.endswith("/chat/completions"):
-            response._content = json_module.dumps({"choices": [{"message": {
-                "content": "### Facts\n**Statement:** Use the canary package manager\n**Tags:** packages\n"
-            }}]}).encode()
+            set_extraction(response, semantic("Use the canary package manager", "packages"))
         return response
 
     async def local_provider(client, url, *, content, headers):
@@ -266,10 +278,7 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
     base = "/api/v1/internal/router/users"
     caller = headers("one") | {"X-API-Key": router_key}
     other = headers("two") | {"X-API-Key": router_key}
-    lesson = {"mode": "trajectory", "goal": "install packages", "session_id": "canary-session", "steps": [
-        {"observation": "remember the canary package manager", "action": ""},
-        {"observation": "which package manager passed", "action": "used the canary package manager"},
-    ]}
+    lesson = promotion("canary-session", correction("Remember the canary package manager"))
     query = {"observation": "which package manager should I use?"}
     persistent = tmp_path / "isolated-chroma"
     monkeypatch.setenv("CHROMA_MODE", "persistent")
@@ -426,9 +435,7 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
     def chat_provider(session, url, **kwargs):
         response = original_post(session, url, **kwargs)
         chat_keys.append(kwargs["headers"]["Idempotency-Key"])
-        response._content = json_module.dumps({"choices": [{"message": {
-            "content": "### Facts\n**Statement:** Use the canary package manager\n**Tags:** packages\n"
-        }}]}).encode()
+        set_extraction(response, semantic("Use the canary package manager", "packages"))
         return response
 
     async def local_provider(client, url, *, content, headers):
@@ -438,7 +445,7 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         key = headers["Idempotency-Key"]
         assert key not in embedding_keys
         embedding_keys.append(key)
-        if isinstance(payload["input"], list) and "passage: \n" in inputs and not overloaded.is_set():
+        if "passage: Use the canary package manager" in inputs and not overloaded.is_set():
             overloaded.set()
             assert await to_thread.run_sync(release.wait, 10)
             if followup == "disconnect":
@@ -455,11 +462,7 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
     caller = headers("one") | {"X-API-Key": router_key}
     receipt = path + "/operations/" + caller["Idempotency-Key"]
     protocol = "acu-mem-learning-retry-v1"
-    lesson = {"mode": "trajectory", "goal": "install packages", "session_id": "incremental-canary", "steps": [
-        {"observation": "", "action": ""},
-        {"observation": "remember the canary package manager", "action": ""},
-        {"observation": "", "action": "used the canary package manager"},
-    ]}
+    lesson = promotion("incremental-canary", correction("Remember the canary package manager"))
     with TestClient(acu_app) as client, ThreadPoolExecutor(max_workers=1) as executor:
         missing = client.get(receipt, headers=caller)
         assert (missing.status_code, missing.json()) == (404, {"state": "not_found", "protocol": protocol})
@@ -469,6 +472,10 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
             assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
             busy = client.post(path + "/memories", headers=caller | {"Idempotency-Key": str(uuid4())}, json=lesson)
             assert (busy.status_code, busy.json()["code"]) == (429, "acu_mem_learning_busy")
+            empty_caller = caller | {"Idempotency-Key": str(uuid4())}
+            empty = client.post(path + "/memories", headers=empty_caller, json=promotion("empty-canary"))
+            assert empty.json() == {"status": "ok", "stats": {}}
+            assert client.get(path + "/operations/" + empty_caller["Idempotency-Key"], headers=empty_caller).json() == {"state": "completed"}
             read = client.post(path + "/retrieve", headers=caller | {"Idempotency-Key": str(uuid4())},
                                json={"observation": "Canary package manager?"})
             assert read.status_code == 200, read.text
@@ -509,7 +516,8 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
             return
         assert learned.status_code == 200, learned.text
         assert chat_keys == prior_chat_keys
-        assert graph.episodic_nodes[0].observation == graph.episodic_nodes[0].action == ""
+        assert not graph.episodic_nodes
+        assert len(graph.semantic_nodes) == 1
         assert client.get(receipt, headers=caller).json() == {"state": "completed"}
         settled = list(settlements)
         assert client.post(path + "/memories", headers=caller, json=lesson).json() == learned.json()
@@ -523,101 +531,82 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         assert (next_receipt.status_code, next_receipt.json()) == (404, {"state": "not_found", "protocol": protocol})
 
 
-def test_router_compact_batches_evidence_and_replays_the_original_receipt(acu_app, relay, monkeypatch, tmp_path):
-    router_key = "synthetic-router-lifecycle-key-fixture"
+@pytest.mark.parametrize("candidates,steps", [([], 0), ([correction("Actually, stop for this fixture only")], 1)])
+def test_router_empty_promotion_checkpoints_without_creating_a_graph(
+    acu_app, relay, monkeypatch, tmp_path, candidates, steps,
+):
     accounts = tmp_path / "accounts.json"
     accounts.write_text('{"101":"one"}')
-    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    key = "synthetic-router-lifecycle-key-fixture"
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", key)
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
     monkeypatch.setenv("CHROMA_MODE", "persistent")
-    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "compact-chroma"))
-    deps.get_config.cache_clear()
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "empty-promotion-chroma"))
+    deps.reset_singletons()
+    caller = headers("one") | {"X-API-Key": key}
+    body = promotion("empty-session", *candidates)
+    path = "/api/v1/internal/router/users/101"
+    with TestClient(acu_app) as client:
+        assert client.post("/api/v1/graphs/router/promotion", headers=headers("one"), json=body).status_code == 404
+        previous = {"mode": "trajectory", "goal": "old fixture", "steps": []}
+        assert client.post(f"{path}/memories", headers=caller, json=previous).status_code == 422
+        for _ in range(2):
+            saved = client.post(f"{path}/memories", headers=caller, json=body)
+            assert saved.json() == {"status": "ok", "stats": {}}
+        assert client.post(f"{path}/memories", headers=caller, json=previous).status_code == 422
+        assert client.get(f"{path}/operations/{caller['Idempotency-Key']}", headers=caller).json() == {"state": "completed"}
+        assert client.get("/api/v1/graphs", headers=headers("one")).json() == {"graphs": []}
+    assert len(relay) == steps and all(call[1].endswith("/chat/completions") for call in relay)
+
+
+def test_router_promotion_batches_structured_memories_on_the_target_graph(acu_app, relay, monkeypatch, tmp_path):
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one"}')
+    key = "synthetic-router-lifecycle-key-fixture"
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "structured-promotion-chroma"))
+    deps.reset_singletons()
     original_post = requests.Session.post
-    windows, batches = [], []
-    correction = "改用 pnpm"
-    verification = "workspace lockfile verified"
-    delivery = "Delivered the verified workspace lockfile."
+    inputs = []
 
     def provider(session, url, **kwargs):
         response = original_post(session, url, **kwargs)
         payload = json_module.loads(kwargs["data"])
         if url.endswith("/embeddings"):
-            batches.append(payload["input"])
-            return response
-        system, user = [message["content"] for message in payload["messages"]]
-        if "chronological coding trajectory" not in system:
-            assert windows
-            assert "prefix tool result" not in user
-            return response
-        windows.append(user)
-        memories = []
-        if correction in user:
-            memories.append({"type": "semantic", "semantic_memory": "Use pnpm for this project",
-                             "tags": ["workspace"], "source": "correction", "confidence": 0.9})
-        if verification in user:
-            assert '"tool": "verify"' in user
-            memories.append({"type": "procedural", "subgoal": "Verify lockfile",
-                             "procedural_memory": "Run the workspace lockfile check",
-                             "source": "explicit", "confidence": 0.8})
-        response._content = json_module.dumps({"choices": [{"message": {
-            "content": json_module.dumps(memories),
-        }}]}).encode()
+            inputs.append(payload["input"])
+        else:
+            evidence = payload["messages"][-1]["content"]
+            assert evidence.index("fixture failure") < evidence.index("fixture success")
+            set_extraction(response, semantic("New fact", "existing tag", "new tag"), {
+                "type": "procedural", "subgoal": "Verify lockfile", "procedural_memory": "Run the workspace lockfile check",
+                "source": "failure_delta", "confidence": 0.8,
+            })
         return response
 
     monkeypatch.setattr(requests.Session, "post", provider)
-    steps = [{"action": "", "observation": "Verify the workspace convention."}]
-    for index in range(34):
-        output = f"prefix tool result {index} " + "x" * 4_000 if index < 29 else ""
-        if index == 13:
-            output += f"{' y' * 8_000}\n\n{correction}"
-        if index == 33:
-            output = verification
-        steps.append({"action": json_module.dumps({"tool": "verify", "input": index}), "observation": output})
-        if index < 25:
-            steps.append({"action": f"Checked tool outcome {index}", "observation": ""})
-    steps.append({"action": delivery, "observation": ""})
-    body = {"mode": "trajectory", "goal": "Verify workspace conventions", "session_id": "compact-session", "steps": steps}
+    tenant = headers("one")
+    caller = headers("one") | {"X-API-Key": key}
+    body = promotion("compact-session", correction("Actually, use the fixture policy"), {
+        "kind": "failure_delta", "window": "Failure output: fixture failure\nSuccess output: fixture success",
+    })
     path = "/api/v1/internal/router/users/101"
-    caller = headers("one") | {"X-API-Key": router_key}
-    receipt = f"{path}/operations/{caller['Idempotency-Key']}"
-
     with TestClient(acu_app) as client:
-        stored = client.post(f"{path}/memories", headers=caller, json=body)
-        assert stored.status_code == 200, stored.text
-        stats = stored.json()["stats"]
-        assert stats["episodic"] == len(steps)
-        assert stats["semantic"] == stats["procedural"] == 1
-        assert correction in "\n".join(windows) and delivery in windows[-1]
-        assert all(any(f"prefix tool result {index} " in window for window in windows) for index in range(29))
-        assert 1 < len(windows) <= 15
-        assert any("Continuing the previous link" in window and correction in window for window in windows)
-        assert 1 < len(batches) <= 5 and all(isinstance(batch, list) and len(batch) <= 16 for batch in batches)
-        with closing(connect(tmp_path / "ledger.sqlite3")) as ledger:
-            count, = ledger.execute("SELECT count(*) FROM model_steps WHERE operation_id=?", (
-                caller["Idempotency-Key"],
-            )).fetchone()
-            assert count == len(relay) == len(windows) + len(batches)
-        assert client.get(receipt, headers=caller).json() == {"state": "completed"}
-        assert client.post(f"{path}/memories", headers=caller, json=body).json() == stored.json()
-        assert len(relay) == count
-        assert client.post(f"{path}/memories", headers=caller, json={**body, "steps": steps[1:]}).status_code == 409
-        assert len(relay) == count
-        nodes = client.get("/api/v1/graphs/router/nodes", headers=headers("one"), params={
-            "node_type": "episodic", "limit": len(steps),
-        }).json()["nodes"]
-        assert [{key: node[key] for key in ("action", "observation")} for node in nodes] == steps
-
-        delta = {**body, "steps": [{"action": "", "observation": "post-compact feedback"},
-                                   {"action": "Verified the follow-up", "observation": "后续验证已通过"}]}
-        follow_up = headers("one") | {"X-API-Key": router_key}
-        before_delta = len(windows)
-        finished = client.post(f"{path}/memories", headers=follow_up, json=delta)
-        assert finished.status_code == 200, finished.text
-        assert finished.json()["stats"]["episodic"] == len(steps) + 3
-        assert len(windows) == before_delta
-        assert client.get(f"{path}/operations/{follow_up['Idempotency-Key']}", headers=follow_up).json() == {
-            "state": "completed",
-        }
+        assert client.post("/api/v1/graphs", headers=tenant, json={"graph_id": "router"}).status_code == 201
+        seeded = client.post("/api/v1/graphs/router/memories", headers=tenant, json={
+            "mode": "structured", "semantic": [{"semantic_memory": "Stored fact", "tags": ["existing tag"]}],
+        })
+        assert seeded.status_code == 200
+        inputs.clear()
+        saved = client.post(f"{path}/memories", headers=caller, json=body)
+        assert saved.status_code == 200, saved.text
+        stats = saved.json()["stats"]
+        assert (stats["episodic"], stats["semantic"], stats["procedural"], stats["tag"]) == (0, 2, 1, 2)
+        assert inputs == [["New fact", "new tag", "Verify lockfile", "Run the workspace lockfile check"]]
+        assert client.post(f"{path}/memories", headers=caller, json=body).json() == saved.json()
+        assert len(inputs) == 1
+        assert client.post(f"{path}/memories", headers=caller, json=promotion("different")).status_code == 409
 
 
 @pytest.mark.parametrize("distinct_subgoal", [False, True])
@@ -719,66 +708,6 @@ def test_concurrent_requests_keep_their_tokens(acu_app, monkeypatch, relay):
     assert {call[0] for call in relay} == {f"Bearer {token}" for token in CALLER_TOKENS.values()}
 
 
-@pytest.mark.parametrize("long_trajectory", [False, True])
-def test_router_learning_reuses_exact_vectors_and_skips_existing_tags(
-    acu_app, relay, monkeypatch, tmp_path, long_trajectory,
-):
-    from plugmem.core import memory, trajectory
-
-    router_key = "synthetic-router-lifecycle-key-fixture"
-    accounts = tmp_path / "accounts.json"
-    accounts.write_text('{"101":"one"}')
-    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
-    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
-    monkeypatch.setenv("CHROMA_MODE", "persistent")
-    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "learning-chroma"))
-    deps.get_config.cache_clear()
-    original_post = requests.Session.post
-    inputs = []
-
-    def provider(session, url, **kwargs):
-        if url.endswith("/embeddings"):
-            inputs.append(json_module.loads(kwargs["data"])["input"])
-        return original_post(session, url, **kwargs)
-
-    monkeypatch.setattr(requests.Session, "post", provider)
-    for name in ("get_subgoal", "get_reward", "get_state"):
-        monkeypatch.setattr(memory, name, lambda *args, **kwargs: "shared subgoal")
-    monkeypatch.setattr(memory, "get_procedural", lambda *args, **kwargs: ("new procedure", "shared subgoal", 0))
-
-    def fact(*args, **kwargs):
-        return {"semantic_memory": "new fact", "tags": ["existing tag", "new tag"], "type": "semantic"}
-
-    monkeypatch.setattr(memory, "get_semantic", lambda *args: [fact()])
-    monkeypatch.setattr(trajectory, "extract_trajectory_memories", lambda *args: [fact()])
-    tenant = headers("one")
-    caller = headers("one") | {"X-API-Key": router_key}
-    path = "/api/v1/internal/router/users/101"
-    step = {"observation": "same observation", "action": "same action"}
-    body = {"mode": "trajectory", "goal": "fixture goal", "steps": [step] * (9 if long_trajectory else 2)}
-    with TestClient(acu_app) as client:
-        assert client.post("/api/v1/graphs", headers=tenant, json={"graph_id": "router"}).status_code == 201
-        seeded = client.post("/api/v1/graphs/router/memories", headers=tenant, json={
-            "mode": "structured", "semantic": [{"semantic_memory": "stored fact", "tags": ["existing tag"]}],
-        })
-        assert seeded.status_code == 200
-        inputs.clear()
-        result = client.post(f"{path}/memories", headers=caller, json=body)
-        assert result.status_code == 200, result.text
-        if long_trajectory:
-            assert inputs == [["same observation\nsame action", "new fact", "new tag"]]
-        else:
-            assert len(inputs) == 6
-            assert set(item[0] if isinstance(item, list) else item for item in inputs) == {
-                "shared subgoal", "new fact", "new tag", "new procedure",
-                "same observation\nsame action", "same observation\n",
-            }
-        original_inputs = inputs.copy()
-        assert client.post(f"{path}/memories", headers=caller, json=body).json() == result.json()
-        assert inputs == original_inputs
-        assert result.json()["stats"]["tag"] == 2
-
-
 def test_learning_embedding_memo_checks_scope_and_does_not_cache_failure(acu_app, relay, monkeypatch):
     from plugmem.api import auth
     from plugmem.clients.acu import current_acu_request
@@ -876,10 +805,7 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
     base = "/api/v1/internal/router/users/101"
     route = f"{base}/idle/memories"
     receipt = f"{base}/idle/operations/{operation}"
-    raw = json_module.dumps({"mode": "trajectory", "goal": "Synthetic isolated increment", "steps": [
-        {"observation": "Fixture started", "action": ""},
-        {"observation": "Fixture done", "action": "Apply fixture correction"},
-    ]}).encode()
+    raw = json_module.dumps(promotion("idle-fixture", correction("Actually, use the idle fixture"))).encode()
     scope = {"user_id": "101", "graph_id": "router", "operation_id": operation, "payload_sha256": sha256(raw).hexdigest()}
     auth = {"X-API-Key": router_key, "X-ACU-Mem-Idle-Grant": grant, "Idempotency-Key": operation,
             "Content-Type": "application/json"}
@@ -943,7 +869,7 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
         assert not calls
         accepted = client.post(route, headers=auth, content=raw)
         assert accepted.status_code == 200, accepted.text
-        assert calls[:2] == ["8a71d52b-12f6-4673-9809-8cadb6def60d", "9ef544ea-5aad-44a2-b58d-33c251e425b7"]
+        assert calls == ["8a71d52b-12f6-4673-9809-8cadb6def60d"]
         assert client.get(receipt, headers=auth).json() == {"state": "completed"}
         assert client.get(receipt, headers=auth | {"X-ACU-Mem-Idle-Grant": grant + "wrong"}).status_code == 404
         assert client.get(receipt, headers=original).status_code == 401
