@@ -73,13 +73,14 @@ const CORRECTION_PATTERNS: RegExp[] = [
 export async function recordPreTool(
   state: SessionState,
   e: PreToolEvent,
+  ts?: number,
 ): Promise<void> {
   const pending =
     (await state.get<Record<string, PendingCall>>(PENDING_KEY)) ?? {};
   pending[e.callId] = {
     toolName: e.toolName,
     toolInput: e.toolInput,
-    ts: Date.now(),
+    ts: ts ?? Date.now(),
   };
   await state.set(PENDING_KEY, pending);
 }
@@ -87,6 +88,7 @@ export async function recordPreTool(
 export async function recordPostTool(
   state: SessionState,
   e: PostToolEvent,
+  ts?: number,
 ): Promise<void> {
   const pending =
     (await state.get<Record<string, PendingCall>>(PENDING_KEY)) ?? {};
@@ -101,7 +103,7 @@ export async function recordPostTool(
       toolName: e.toolName,
       toolInput: e.toolInput,
       toolResult: e.toolResult,
-      ts: Date.now(),
+      ts: ts ?? Date.now(),
     });
     return;
   }
@@ -111,7 +113,7 @@ export async function recordPostTool(
   // Look for a recent failure on the same tool to pair with this success.
   const failures =
     (await state.get<FailureRecord[]>(FAILURES_KEY)) ?? [];
-  const now = Date.now();
+  const now = ts ?? Date.now();
   const matchIndex = failures.findIndex(
     (f) =>
       f.toolName === e.toolName &&
@@ -140,12 +142,13 @@ export async function recordPostTool(
 export async function recordUserPrompt(
   state: SessionState,
   e: UserPromptEvent,
+  ts?: number,
 ): Promise<void> {
   if (!matchesCorrectionPattern(e.prompt)) return;
   await appendCandidate(state, {
     kind: "correction",
     window: `User correction: ${e.prompt.slice(0, 1500)}`,
-    ts: Date.now(),
+    ts: ts ?? Date.now(),
   });
 }
 
