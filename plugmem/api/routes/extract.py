@@ -29,13 +29,13 @@ def extract(body: ExtractRequest) -> ExtractResponse:
     return extract_candidates(body.candidates)
 
 
-def extract_candidates(candidates: list[CandidateInput]) -> ExtractResponse:
+def extract_candidates(candidates: list[CandidateInput], *, router: bool = False) -> ExtractResponse:
     if not candidates:
         return ExtractResponse(memories=[])
 
     windows = [{"kind": candidate.kind, "window": candidate.window} for candidate in candidates]
     llm = get_llm()
-    raw = extract_coding_memories(llm, windows)
+    raw = extract_coding_memories(llm, windows, router=router)
 
     memories = []
     for m in raw:

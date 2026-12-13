@@ -50,7 +50,7 @@ def promote_router_memories(body: RouterPromotionRequest) -> MemoryInsertRespons
     request = current_acu_request.get()
     if not request or not request.router_lifecycle:
         raise HTTPException(status_code=404, detail="Not found")
-    extracted = extract_candidates(body.candidates).memories
+    extracted = extract_candidates(body.candidates, router=True).memories
     if not extracted:
         return MemoryInsertResponse()
 
