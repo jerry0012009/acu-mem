@@ -147,9 +147,7 @@ class Scheduler:
     async def watch(self):
         while True:
             await asyncio.sleep(0.25)
-            if self.active and (status := self.status()) != "open":
-                for job in tuple(self.active):
-                    self.cancel(job, status, 503)
+            self.status()
 
     async def work(self):
         while True:

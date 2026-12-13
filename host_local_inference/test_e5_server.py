@@ -7,7 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
-from e5_server import MODEL, Scheduler, create_app
+from e5_server import Job, MODEL, Scheduler, create_app
 
 
 class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
@@ -63,6 +63,29 @@ class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PressureAdmissionTest(unittest.TestCase):
+    def test_pressure_does_not_cancel_inflight_job(self):
+        async def exercise():
+            scheduler = Scheduler(None)
+            job = Job(
+                "query",
+                ["synthetic reference"],
+                200,
+                asyncio.get_running_loop().create_future(),
+            )
+            scheduler.active.add(job)
+            with patch("e5_server.under_pressure", return_value=True):
+                watcher = asyncio.create_task(scheduler.watch())
+                try:
+                    await asyncio.sleep(0.3)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+            self.assertIn(job, scheduler.active)
+            self.assertFalse(job.cancelled.is_set())
+            self.assertFalse(job.result.done())
+
+        asyncio.run(exercise())
+
     def test_high_cpu_allows_request_and_io_memory_pressure_trigger_cooldown(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
