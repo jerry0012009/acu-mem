@@ -245,7 +245,7 @@ class ExtractRequest(BaseModel):
 
 
 class RouterPromotionCandidate(CandidateInput):
-    window: str = Field(min_length=1, max_length=4096)
+    window: str = Field(min_length=1)
     model_config = {"extra": "forbid"}
 
 
