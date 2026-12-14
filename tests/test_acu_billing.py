@@ -744,6 +744,39 @@ def test_learning_embedding_memo_checks_scope_and_does_not_cache_failure(acu_app
             assert calls == ["retry", "retry", ["batch miss"]]
 
 
+def test_local_query_deadline_starts_when_embedding_begins():
+    import anyio
+
+    from plugmem.clients.acu import ACUEmbeddingClient, ACURequest, current_acu_request
+    from plugmem.config import LOCAL_EMBEDDING_MODEL
+
+    class Relay:
+        base_url = "https://new-api.invalid/internal/services/acu-mem/v1"
+
+        def post(self, path, payload, timeout, decode):
+            assert path == "embeddings"
+            assert timeout == 2
+            assert current_acu_request.get().embedding_deadline is not None
+            return decode({
+                "model": LOCAL_EMBEDDING_MODEL,
+                "data": [{"index": 0, "embedding": [0.0] * 384}],
+            })
+
+    async def exercise():
+        request = ACURequest(
+            tenant="one", bearer=CALLER_TOKENS["one"], task_id=anyio.get_current_task().id,
+            operation_id=str(uuid4()), embedding_role="query",
+        )
+        marker = current_acu_request.set(request)
+        try:
+            assert ACUEmbeddingClient(Relay(), LOCAL_EMBEDDING_MODEL, 2048).embed("query") == [0.0] * 384
+        finally:
+            current_acu_request.reset(marker)
+        assert request.embedding_deadline is not None
+
+    anyio.run(exercise)
+
+
 def test_missing_credentials_and_deferred_work_fail_closed(acu_app, relay):
     captured = []
 

@@ -24,6 +24,7 @@ from plugmem.config import ACUConfig, LOCAL_EMBEDDING_MODEL
 ACU_CHAT_READ_TIMEOUT_SECONDS = 120
 IDLE_GRANT = re.compile(r"ig1\.[A-Za-z0-9_.-]{16,2030}")
 _OPERATION_EMBEDDING_LIMIT = 256
+LOCAL_QUERY_EMBEDDING_DEADLINE_SECONDS = 3.5
 
 
 class ACUInferenceError(RuntimeError):
@@ -332,6 +333,8 @@ class ACUEmbeddingClient(EmbeddingClient):
                 raise ACUInferenceError(502, "Local embedding caller disconnected")
             inputs = [role + ": " + (text[:min(self._max_text_len, 2048)] or "\n") for text in texts]
             timeout, batch_limit = (2, 2) if role == "query" else (13, 8)
+            if role == "query" and request.embedding_deadline is None:
+                request.embedding_deadline = monotonic() + LOCAL_QUERY_EMBEDDING_DEADLINE_SECONDS
         else:
             inputs = [text[:self._max_text_len] for text in texts]
             timeout, batch_limit = (120 if batch else 60), len(inputs)

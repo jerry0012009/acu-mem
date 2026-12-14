@@ -153,7 +153,6 @@ class ACURequestMiddleware:
                 if request.embedding_role == "passage":
                     await self.run_operation(sanitized_scope, receive, send_without_credentials, config, request, headers, graph_path=graph_path)
                     return
-                request.embedding_deadline = monotonic() + 3.5
                 try:
                     self.local_recalls.acquire_nowait()
                 except WouldBlock:
