@@ -15,7 +15,13 @@ from fastapi import APIRouter, Depends
 
 from plugmem.api.auth import require_api_key
 from plugmem.api.dependencies import get_llm
-from plugmem.api.schemas import CandidateInput, ExtractRequest, ExtractResponse, ExtractedMemory
+from plugmem.api.schemas import (
+    CandidateInput,
+    ExtractRequest,
+    ExtractResponse,
+    ExtractedMemory,
+    RouterPromotionCandidate,
+)
 from plugmem.clients.acu import acu_request_worker
 from plugmem.inference.promotion import extract_coding_memories
 
@@ -29,11 +35,15 @@ def extract(body: ExtractRequest) -> ExtractResponse:
     return extract_candidates(body.candidates)
 
 
-def extract_candidates(candidates: list[CandidateInput], *, router: bool = False) -> ExtractResponse:
+def extract_candidates(
+    candidates: list[CandidateInput | RouterPromotionCandidate],
+    *,
+    router: bool = False,
+) -> ExtractResponse:
     if not candidates:
         return ExtractResponse(memories=[])
 
-    windows = [{"kind": candidate.kind, "window": candidate.window} for candidate in candidates]
+    windows = [_candidate_payload(candidate) for candidate in candidates]
     llm = get_llm()
     raw = extract_coding_memories(llm, windows, router=router)
 
@@ -45,3 +55,23 @@ def extract_candidates(candidates: list[CandidateInput], *, router: bool = False
             logger.info("extract: dropping invalid memory %r: %s", m, e)
 
     return ExtractResponse(memories=memories)
+
+
+def _candidate_payload(candidate: CandidateInput | RouterPromotionCandidate) -> dict:
+    payload = {"kind": candidate.kind, "window": candidate.window}
+    content = getattr(candidate, "content", None)
+    if content is not None:
+        payload["content"] = [
+            _content_part_payload(part.model_dump(exclude_none=True))
+            for part in content
+        ]
+    return payload
+
+
+def _content_part_payload(part: dict) -> dict:
+    if part.get("type") != "image_url":
+        return part
+    return {
+        "type": "image_url",
+        "image_url": {"url": part["image_url"]["url"]},
+    }

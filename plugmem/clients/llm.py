@@ -19,7 +19,7 @@ import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Union
 
 from openai import AzureOpenAI, OpenAI
 
@@ -53,13 +53,17 @@ def current_phase() -> str:
     return _current_phase.get()
 
 
+MessageContent = Union[str, Dict[str, Any], List[Dict[str, Any]]]
+ChatMessage = Dict[str, Union[str, Dict[str, Any], List[Dict[str, Any]]]]
+
+
 class LLMClient(ABC):
     """Abstract interface for LLM completion."""
 
     @abstractmethod
     def complete(
         self,
-        messages: List[Dict[str, str]],
+        messages: List["ChatMessage"],
         temperature: float = 0,
         top_p: float = 1.0,
         max_tokens: int = 4096,
@@ -113,7 +117,7 @@ class OpenAICompatibleLLMClient(LLMClient):
 
     def complete(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[ChatMessage],
         temperature: float = 0,
         top_p: float = 1.0,
         max_tokens: int = 4096,
@@ -161,14 +165,19 @@ class OpenAICompatibleLLMClient(LLMClient):
 
         return ""
 
-    def _log_usage(self, response: Any, messages: List[Dict[str, str]]) -> None:
+    def _log_usage(self, response: Any, messages: List[ChatMessage]) -> None:
         if not self.token_usage_file:
             return
         try:
             usage = response.usage
             if usage is None:
                 return
-            prompt_preview = messages[1]["content"][:100] if len(messages) > 1 else ""
+            prompt = messages[1].get("content", "") if len(messages) > 1 else ""
+            prompt_preview = (
+                prompt[:100]
+                if isinstance(prompt, str)
+                else json.dumps(prompt, ensure_ascii=False)[:100]
+            )
             entry = {
                 "model": self.model,
                 "phase": current_phase(),

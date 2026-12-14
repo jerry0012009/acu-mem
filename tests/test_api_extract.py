@@ -1,12 +1,14 @@
 """Tests for the /api/v1/extract promotion-gate endpoint."""
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from plugmem.api import dependencies as deps
-from plugmem.api.schemas import RouterPromotionCandidate
+from plugmem.api.schemas import RouterPromotionCandidate, RouterPromotionRequest
 from plugmem.inference import promotion as promo
 
 
@@ -21,6 +23,13 @@ class CannedLLM:
     def complete(self, messages, temperature=0, top_p=1.0, max_tokens=4096):
         self.calls.append({"messages": messages, "max_tokens": max_tokens})
         return self.response
+
+
+SMALL_PNG = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+/P1sAAAAASUVORK5CYII="
+)
 
 
 def _swap_llm(canned: CannedLLM):
@@ -138,6 +147,81 @@ def test_router_promotion_candidate_accepts_large_evidence_window():
     assert candidate.window == window
 
 
+def test_router_promotion_candidate_accepts_controlled_multimodal_content():
+    image_url = SMALL_PNG
+    candidate = RouterPromotionCandidate(
+        kind="correction",
+        window="The user selected the attached design.",
+        content=[
+            {"type": "text", "text": "Use the selected design in future work."},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ],
+    )
+    assert [part.type for part in candidate.content] == ["text", "image_url"]
+    assert candidate.content[1].image_url.url == image_url
+
+
+def test_router_promotion_candidate_rejects_remote_image_urls():
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(
+            kind="correction",
+            window="window",
+            content=[{"type": "image_url", "image_url": {"url": "https://example.invalid/image.png"}}],
+        )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "text", "unexpected": True}],
+        [{"type": "image_url", "image_url": {"url": SMALL_PNG, "unexpected": True}}],
+    ],
+)
+def test_router_promotion_candidate_rejects_extra_content_fields(content):
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(kind="correction", window="window", content=content)
+
+
+def test_router_promotion_candidate_rejects_invalid_image_base64():
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(
+            kind="correction",
+            window="window",
+            content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        )
+
+
+def test_router_promotion_candidate_rejects_image_over_4_mib():
+    image = b"\x89PNG\r\n\x1a\n" + b"x" * (4 * 1024 * 1024 - 7)
+    encoded = base64.b64encode(image).decode()
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(
+            kind="correction",
+            window="window",
+            content=[{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}],
+        )
+
+
+def test_router_promotion_request_rejects_images_over_8_mib_total():
+    encoded = []
+    for _ in range(3):
+        image = b"\x89PNG\r\n\x1a\n" + b"x" * (3 * 1024 * 1024 - 7)
+        encoded.append(base64.b64encode(image).decode())
+    with pytest.raises(ValidationError):
+        RouterPromotionRequest(
+            mode="promotion",
+            session_id="session",
+            candidates=[{
+                "kind": "correction",
+                "window": "window",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{value}"}}
+                    for value in encoded
+                ],
+            }],
+        )
+
+
 # ------------------------------------------------------------------ #
 # Direct unit tests on the extractor (no LLM round-trip)
 # ------------------------------------------------------------------ #
@@ -180,6 +264,161 @@ def test_scope_guidance_is_router_specific():
     assert "metrics table" not in router_messages[0]["content"]
     assert scope_rule not in legacy_messages[0]["content"]
     assert router_messages[1] == legacy_messages[1]
+
+
+def test_extractor_passes_router_multimodal_content_to_llm():
+    image_url = SMALL_PNG
+    candidate = RouterPromotionCandidate(
+        kind="correction",
+        window="The user selected the attached design.",
+        content=[
+            {"type": "text", "text": "Use the selected design in future work."},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ],
+    )
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(
+        canned,
+        [candidate.model_dump(exclude_none=True)],
+        router=True,
+    )
+
+    user_content = canned.calls[0]["messages"][1]["content"]
+    assert isinstance(user_content, list)
+    assert {"type": "text", "text": "Use the selected design in future work."} in user_content
+    assert {
+        "type": "image_url",
+        "image_url": {"url": image_url},
+    } in user_content
+
+
+def test_extractor_deduplicates_window_lines_but_keeps_extra_text_and_image_order():
+    line_parts = [
+        {"type": "text", "text": "PREVIOUSLY PROCESSED CONTEXT:"},
+        {"type": "text", "text": "NEW EVIDENCE:"},
+        {"type": "text", "text": '{"role":"user","text":"Use the screenshot."}'},
+    ]
+    window = "\n".join(part["text"] for part in line_parts)
+    candidate = {
+        "kind": "correction",
+        "window": window,
+        "content": [
+            *line_parts,
+            {"type": "image_url", "image_url": {"url": SMALL_PNG, "detail": "high"}},
+            {"type": "text", "text": "The user explicitly selected this convention."},
+        ],
+    }
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(canned, [candidate], router=True)
+
+    content = canned.calls[0]["messages"][1]["content"]
+    assert content == [
+        {"type": "text", "text": "CANDIDATES:"},
+        {"type": "text", "text": "\n--- Candidate 1 (kind: correction) ---"},
+        *line_parts,
+        {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+        {"type": "text", "text": "The user explicitly selected this convention."},
+    ]
+    rendered_text = "\n".join(part.get("text", "") for part in content if part["type"] == "text")
+    assert rendered_text.count(window) == 1
+
+
+def test_extractor_keeps_window_only_text_in_order_with_interleaved_content():
+    candidate = {
+        "kind": "correction",
+        "window": "WINDOW-ONLY\nbefore\nafter",
+        "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+            {"type": "text", "text": "after"},
+            {"type": "text", "text": "EXTRA"},
+        ],
+    }
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(canned, [candidate], router=True)
+
+    content = canned.calls[0]["messages"][1]["content"]
+    assert [
+        part.get("text", "[IMAGE]")
+        for part in content[1:]
+    ] == [
+        "\n--- Candidate 1 (kind: correction) ---",
+        "WINDOW-ONLY",
+        "before",
+        "[IMAGE]",
+        "after",
+        "EXTRA",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("window", "parts", "expected", "header"),
+    [
+        (
+            "after",
+            [
+                {"type": "image_url", "image_url": {"url": SMALL_PNG, "detail": "high"}},
+                {"type": "text", "text": "after"},
+            ],
+            ["[IMAGE]", "after"],
+            "\n--- Candidate 1 (kind: correction) ---",
+        ),
+        (
+            "before\nafter",
+            [
+                {"type": "text", "text": "before"},
+                {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+                {"type": "text", "text": "EXTRA"},
+                {"type": "text", "text": "after"},
+            ],
+            ["before", "[IMAGE]", "EXTRA", "after"],
+            "\n--- Candidate 1 (kind: correction) ---",
+        ),
+        (
+            "same",
+            [
+                {"type": "text", "text": "same"},
+                {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+                {"type": "text", "text": "same"},
+            ],
+            ["[IMAGE]", "same"],
+            "\n--- Candidate 1 (kind: correction) ---\nsame",
+        ),
+    ],
+)
+def test_extractor_keeps_single_and_late_matches_in_original_order(
+    window, parts, expected, header,
+):
+    canned = CannedLLM("[]")
+    promo.extract_coding_memories(
+        canned,
+        [{"kind": "correction", "window": window, "content": parts}],
+        router=True,
+    )
+
+    content = canned.calls[0]["messages"][1]["content"]
+    assert [
+        part.get("text", "[IMAGE]")
+        for part in content[1:]
+    ] == [
+        header,
+        *expected,
+    ]
+
+
+def test_extractor_keeps_text_only_user_content_as_string():
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(
+        canned,
+        [{"kind": "correction", "window": "The user selected the text-only design."}],
+        router=True,
+    )
+
+    assert isinstance(canned.calls[0]["messages"][1]["content"], str)
 
 
 def test_extractor_filters_invalid_source():

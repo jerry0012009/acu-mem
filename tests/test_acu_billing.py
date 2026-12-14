@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json as json_module
 import re
 from hashlib import sha256
@@ -28,6 +29,11 @@ CALLER_TOKENS = {"one": "sk-" + "One123" * 8, "two": "sk-" + "Two456" * 8}
 EXTRACT = {"candidates": [{"kind": "correction", "window": "Use the corrected test fixture."}]}
 SERVICE_KEY = "synthetic-private-service-key-fixture"
 PRIVATE_BASE = "https://new-api.invalid/internal/services/acu-mem/v1"
+SMALL_PNG = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+/P1sAAAAASUVORK5CYII="
+)
 
 
 def promotion(session_id, *windows):
@@ -557,6 +563,62 @@ def test_router_empty_promotion_checkpoints_without_creating_a_graph(
         assert client.get(f"{path}/operations/{caller['Idempotency-Key']}", headers=caller).json() == {"state": "completed"}
         assert client.get("/api/v1/graphs", headers=headers("one")).json() == {"graphs": []}
     assert len(relay) == steps and all(call[1].endswith("/chat/completions") for call in relay)
+
+
+def test_router_promotion_multimodal_payload_reaches_console_without_detail(
+    acu_app, monkeypatch, tmp_path,
+):
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    deps.get_config.cache_clear()
+    captured = []
+    window = "User selected the attached reference."
+
+    def provider(session, url, **kwargs):
+        payload = json_module.loads(kwargs["data"])
+        if url.endswith("/chat/completions"):
+            captured.append(payload)
+            response = {"choices": [{"message": {"content": "[]"}}], "usage": {
+                "prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4,
+            }}
+        else:
+            raise AssertionError(f"unexpected Console request: {url}")
+        upstream = requests.Response()
+        upstream.status_code = 200
+        upstream._content = json_module.dumps(response).encode()
+        return upstream
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    body = promotion("image-session", {
+        "kind": "correction",
+        "window": window,
+        "content": [
+            {"type": "text", "text": window},
+            {"type": "image_url", "image_url": {"url": SMALL_PNG, "detail": "high"}},
+            {"type": "text", "text": "Preserve the selected visual convention."},
+        ],
+    })
+    path = "/api/v1/internal/router/users/101/memories"
+    caller = headers("one") | {"X-API-Key": router_key}
+
+    with TestClient(acu_app) as client:
+        response = client.post(path, headers=caller, json=body)
+
+    assert response.status_code == 200, response.text
+    assert len(captured) == 1
+    content = captured[0]["messages"][-1]["content"]
+    assert content[0] == {"type": "text", "text": "CANDIDATES:"}
+    assert window in content[1]["text"]
+    assert sum(window in part.get("text", "") for part in content if part["type"] == "text") == 1
+    assert content[2] == {"type": "image_url", "image_url": {"url": SMALL_PNG}}
+    assert content[3] == {"type": "text", "text": "Preserve the selected visual convention."}
+    assert "detail" not in json_module.dumps(content)
+
+    encoded = SMALL_PNG.split(",", 1)[1]
+    assert base64.b64decode(content[2]["image_url"]["url"].split(",", 1)[1]) == base64.b64decode(encoded)
 
 
 def test_router_promotion_batches_structured_memories_on_the_target_graph(acu_app, relay, monkeypatch, tmp_path):

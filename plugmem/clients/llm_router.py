@@ -37,7 +37,7 @@ from typing import Dict, List, Optional
 
 import yaml
 
-from plugmem.clients.llm import LLMClient, OpenAICompatibleLLMClient
+from plugmem.clients.llm import ChatMessage, LLMClient, OpenAICompatibleLLMClient
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +74,7 @@ class LLMRouter:
 
     def complete(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[ChatMessage],
         temperature: float = 0,
         top_p: float = 1.0,
         max_tokens: int = 4096,

@@ -14,9 +14,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from plugmem.clients.llm import LLMClient, with_phase
+from plugmem.clients.llm import LLMClient, MessageContent, with_phase
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ Return [] if no candidate warrants a memory."""
 
 def extract_coding_memories(
     llm: LLMClient,
-    candidates: List[Dict[str, str]],
+    candidates: List[Dict[str, Any]],
     *,
     max_tokens: int = 2048,
     router: bool = False,
@@ -95,7 +95,12 @@ def extract_coding_memories(
     return _extract_memories(llm, prompt + _OUTPUT, _format_candidates(candidates), max_tokens)
 
 
-def _extract_memories(llm: LLMClient, system_prompt: str, evidence: str, max_tokens: int) -> List[Dict[str, Any]]:
+def _extract_memories(
+    llm: LLMClient,
+    system_prompt: str,
+    evidence: MessageContent,
+    max_tokens: int,
+) -> List[Dict[str, Any]]:
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": evidence},
@@ -115,13 +120,126 @@ def _extract_memories(llm: LLMClient, system_prompt: str, evidence: str, max_tok
     return [m for m in parsed if _is_valid_memory(m)]
 
 
-def _format_candidates(candidates: List[Dict[str, str]]) -> str:
+def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
+    if not any(_has_image_content(candidate) for candidate in candidates):
+        return _format_text_candidates(candidates)
+
+    parts: List[Dict[str, Any]] = [{"type": "text", "text": "CANDIDATES:"}]
+    for i, candidate in enumerate(candidates, 1):
+        content = candidate.get("content") or []
+        kind = candidate.get("kind", "unknown")
+        window = candidate.get("window", "")
+        window_match = _match_window_text_parts(content, window)
+        duplicate_text_parts = _duplicate_window_text_parts(content, window)
+        render_window_as_parts = (
+            window_match is not None
+            and (
+                len(window_match[0]) > 1
+                or min(window_match[0]) != 0
+                or any(gap.strip("\n") for gap in window_match[1])
+            )
+        )
+        header = f"\n--- Candidate {i} (kind: {kind}) ---"
+        if not render_window_as_parts:
+            header += f"\n{window}"
+        parts.append({"type": "text", "text": header})
+        if render_window_as_parts:
+            matched_indices, gaps = window_match
+            matched_position = 0
+            for part_index, content_part in enumerate(content):
+                if (
+                    matched_position < len(matched_indices)
+                    and part_index == matched_indices[matched_position]
+                ):
+                    gap = gaps[matched_position].strip("\n")
+                    if gap:
+                        parts.append({"type": "text", "text": gap})
+                    parts.append(_normalize_content_part(content_part))
+                    matched_position += 1
+                    continue
+                parts.append(_normalize_content_part(content_part))
+            gap = gaps[-1].strip("\n")
+            if gap:
+                parts.append({"type": "text", "text": gap})
+            continue
+        for part_index, content_part in enumerate(content):
+            if part_index in (duplicate_text_parts or set()):
+                continue
+            parts.append(_normalize_content_part(content_part))
+    return parts
+
+
+def _format_text_candidates(candidates: List[Dict[str, Any]]) -> str:
     out = ["CANDIDATES:"]
     for i, c in enumerate(candidates, 1):
         kind = c.get("kind", "unknown")
         window = c.get("window", "")
         out.append(f"\n--- Candidate {i} (kind: {kind}) ---\n{window}")
+        content = c.get("content") or []
+        duplicate_text_parts = _duplicate_window_text_parts(content, window)
+        text_parts = [
+            part.get("text", "")
+            for index, part in enumerate(content)
+            if part.get("type") == "text"
+            and index not in (duplicate_text_parts or set())
+        ]
+        if text_parts:
+            out.append("\n".join(text_parts))
     return "\n".join(out)
+
+
+def _has_image_content(candidate: Dict[str, Any]) -> bool:
+    return any(
+        part.get("type") == "image_url"
+        for part in candidate.get("content") or []
+    )
+
+
+def _duplicate_window_text_parts(
+    content: List[Dict[str, Any]],
+    window: str,
+) -> Optional[set[int]]:
+    match = _match_window_text_parts(content, window)
+    if match is None:
+        return None
+    return set(match[0])
+
+
+def _match_window_text_parts(
+    content: List[Dict[str, Any]],
+    window: str,
+) -> Optional[Tuple[List[int], List[str]]]:
+    text_parts = [
+        (index, part.get("text", ""))
+        for index, part in enumerate(content)
+        if part.get("type") == "text"
+    ]
+    if not text_parts:
+        return None
+
+    cursor = 0
+    matched_indices: List[int] = []
+    gaps: List[str] = []
+    for index, text in text_parts:
+        position = window.find(text, cursor)
+        if position < 0:
+            continue
+        matched_indices.append(index)
+        gaps.append(window[cursor:position])
+        cursor = position + len(text)
+    if not matched_indices:
+        return None
+    gaps.append(window[cursor:])
+    return matched_indices, gaps
+
+
+def _normalize_content_part(content_part: Dict[str, Any]) -> Dict[str, Any]:
+    if content_part.get("type") != "image_url":
+        return dict(content_part)
+    return {
+        "type": "image_url",
+        "image_url": {"url": content_part["image_url"]["url"]},
+    }
 
 
 def _parse_json_array(raw: str) -> Optional[List[Any]]:
