@@ -7,7 +7,16 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
-from e5_server import Job, MODEL, Scheduler, create_app
+from e5_server import (
+    IO_PRESSURE_AVG10_LIMIT,
+    MEMORY_PRESSURE_AVG10_LIMIT,
+    MIN_AVAILABLE_MEMORY_KIB,
+    Job,
+    MODEL,
+    Scheduler,
+    create_app,
+    under_pressure,
+)
 
 
 class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
@@ -110,7 +119,8 @@ class PressureAdmissionTest(unittest.TestCase):
                     response = client.post("/v1/embeddings", json=request)
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(len(response.json()["data"][0]["embedding"]), 384)
-                    for resource, high in (("io", 6), ("memory", 3)):
+                    for resource, high in (("io", IO_PRESSURE_AVG10_LIMIT + 1),
+                                           ("memory", MEMORY_PRESSURE_AVG10_LIMIT + 1)):
                         with self.subTest(resource=resource):
                             scheduler.cooldown = 0
                             pressure = root / "pressure" / resource
@@ -120,6 +130,42 @@ class PressureAdmissionTest(unittest.TestCase):
                             self.assertEqual(client.get("/health").json()["status"], "pressure")
                 finally:
                     worker.cancel()
+
+    def test_pressure_thresholds_accept_boundary_and_reject_beyond_it(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pressure").mkdir()
+            (root / "meminfo").write_text(f"MemAvailable:   {MIN_AVAILABLE_MEMORY_KIB} kB\n")
+            proc_open = Path.open
+
+            def open_fixture(path, *args, **kwargs):
+                if path.is_relative_to("/proc"):
+                    path = root / path.relative_to("/proc")
+                return proc_open(path, *args, **kwargs)
+
+            def set_pressure(resource, value):
+                for name in ("memory", "io"):
+                    (root / "pressure" / name).write_text(
+                        f"full avg10={value if name == resource else 0}\n"
+                    )
+
+            with patch.object(Path, "open", open_fixture):
+                for resource, limit in (("memory", MEMORY_PRESSURE_AVG10_LIMIT),
+                                         ("io", IO_PRESSURE_AVG10_LIMIT)):
+                    with self.subTest(resource=resource, side="boundary"):
+                        set_pressure(resource, limit)
+                        self.assertFalse(under_pressure())
+                    with self.subTest(resource=resource, side="above"):
+                        set_pressure(resource, limit + 0.01)
+                        self.assertTrue(under_pressure())
+
+                for available, expected in ((MIN_AVAILABLE_MEMORY_KIB, False),
+                                            (MIN_AVAILABLE_MEMORY_KIB - 1, True)):
+                    with self.subTest(available=available):
+                        (root / "pressure/memory").write_text("full avg10=0\n")
+                        (root / "pressure/io").write_text("full avg10=0\n")
+                        (root / "meminfo").write_text(f"MemAvailable:   {available} kB\n")
+                        self.assertEqual(under_pressure(), expected)
 
     def encode(self, text, role, options, cancelled):
         return [1.0] + [0.0] * 383, 3

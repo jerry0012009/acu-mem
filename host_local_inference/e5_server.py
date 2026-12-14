@@ -23,6 +23,9 @@ DIGESTS = {
     "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
 }
 LOG = logging.getLogger("acu-mem-e5")
+MEMORY_PRESSURE_AVG10_LIMIT = 5
+IO_PRESSURE_AVG10_LIMIT = 12
+MIN_AVAILABLE_MEMORY_KIB = 4096 * 1024
 
 
 class Model:
@@ -57,14 +60,14 @@ class Model:
 
 
 def under_pressure():
-    for resource, maximum in (("memory", 2), ("io", 5)):
+    for resource, maximum in (("memory", MEMORY_PRESSURE_AVG10_LIMIT), ("io", IO_PRESSURE_AVG10_LIMIT)):
         with Path("/proc/pressure", resource).open() as source:
             line = next(line for line in source if line.startswith("full "))
         if float(line.split()[1].split("=")[1]) > maximum:
             return True
     with Path("/proc/meminfo").open() as source:
         available = next(int(line.split()[1]) for line in source if line.startswith("MemAvailable:"))
-    return available < 8000 * 1024
+    return available < MIN_AVAILABLE_MEMORY_KIB
 
 
 @dataclass(eq=False)
