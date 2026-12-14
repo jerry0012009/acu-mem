@@ -129,16 +129,13 @@ def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
         content = candidate.get("content") or []
         kind = candidate.get("kind", "unknown")
         window = candidate.get("window", "")
+        duplicate_text_parts = _duplicate_window_text_parts(content, window)
         parts.append({
             "type": "text",
             "text": f"\n--- Candidate {i} (kind: {kind}) ---\n{window}",
         })
         for part_index, content_part in enumerate(content):
-            if (
-                part_index == 0
-                and content_part.get("type") == "text"
-                and content_part.get("text") == window
-            ):
+            if part_index in duplicate_text_parts:
                 continue
             parts.append(_normalize_content_part(content_part))
     return parts
@@ -150,11 +147,13 @@ def _format_text_candidates(candidates: List[Dict[str, Any]]) -> str:
         kind = c.get("kind", "unknown")
         window = c.get("window", "")
         out.append(f"\n--- Candidate {i} (kind: {kind}) ---\n{window}")
+        content = c.get("content") or []
+        duplicate_text_parts = _duplicate_window_text_parts(content, window)
         text_parts = [
             part.get("text", "")
-            for index, part in enumerate(c.get("content") or [])
+            for index, part in enumerate(content)
             if part.get("type") == "text"
-            and not (index == 0 and part.get("text") == window)
+            and index not in duplicate_text_parts
         ]
         if text_parts:
             out.append("\n".join(text_parts))
@@ -166,6 +165,24 @@ def _has_image_content(candidate: Dict[str, Any]) -> bool:
         part.get("type") == "image_url"
         for part in candidate.get("content") or []
     )
+
+
+def _duplicate_window_text_parts(
+    content: List[Dict[str, Any]],
+    window: str,
+) -> set[int]:
+    text_parts = [
+        (index, part.get("text", ""))
+        for index, part in enumerate(content)
+        if part.get("type") == "text"
+    ]
+    if not text_parts:
+        return set()
+
+    for end in range(len(text_parts), 0, -1):
+        if "\n".join(text for _, text in text_parts[:end]) == window:
+            return {index for index, _ in text_parts[:end]}
+    return set()
 
 
 def _normalize_content_part(content_part: Dict[str, Any]) -> Dict[str, Any]:

@@ -293,6 +293,39 @@ def test_extractor_passes_router_multimodal_content_to_llm():
     } in user_content
 
 
+def test_extractor_deduplicates_window_lines_but_keeps_extra_text_and_image_order():
+    line_parts = [
+        {"type": "text", "text": "PREVIOUSLY PROCESSED CONTEXT:"},
+        {"type": "text", "text": "NEW EVIDENCE:"},
+        {"type": "text", "text": '{"role":"user","text":"Use the screenshot."}'},
+    ]
+    window = "\n".join(part["text"] for part in line_parts)
+    candidate = {
+        "kind": "correction",
+        "window": window,
+        "content": [
+            *line_parts,
+            {"type": "image_url", "image_url": {"url": SMALL_PNG, "detail": "high"}},
+            {"type": "text", "text": "The user explicitly selected this convention."},
+        ],
+    }
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(canned, [candidate], router=True)
+
+    content = canned.calls[0]["messages"][1]["content"]
+    assert content == [
+        {"type": "text", "text": "CANDIDATES:"},
+        {
+            "type": "text",
+            "text": f"\n--- Candidate 1 (kind: correction) ---\n{window}",
+        },
+        {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+        {"type": "text", "text": "The user explicitly selected this convention."},
+    ]
+    assert sum(window in part.get("text", "") for part in content if part["type"] == "text") == 1
+
+
 def test_extractor_keeps_text_only_user_content_as_string():
     canned = CannedLLM("[]")
 
