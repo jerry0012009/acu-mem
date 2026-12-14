@@ -175,6 +175,9 @@ def test_scope_guidance_is_router_specific():
     assert scope_rule in router_messages[0]["content"]
     assert "For correction, evaluate each claim separately." in router_messages[0]["content"]
     assert "Drop that detail and keep any supported part of the correction." in router_messages[0]["content"]
+    assert "A question about a missing convention can be that critique." in router_messages[0]["content"]
+    assert "for example" not in router_messages[0]["content"].lower()
+    assert "metrics table" not in router_messages[0]["content"]
     assert scope_rule not in legacy_messages[0]["content"]
     assert router_messages[1] == legacy_messages[1]
 
