@@ -43,10 +43,7 @@ def extract_candidates(
     if not candidates:
         return ExtractResponse(memories=[])
 
-    windows = [
-        candidate.model_dump(exclude_none=True)
-        for candidate in candidates
-    ]
+    windows = [_candidate_payload(candidate) for candidate in candidates]
     llm = get_llm()
     raw = extract_coding_memories(llm, windows, router=router)
 
@@ -58,3 +55,23 @@ def extract_candidates(
             logger.info("extract: dropping invalid memory %r: %s", m, e)
 
     return ExtractResponse(memories=memories)
+
+
+def _candidate_payload(candidate: CandidateInput | RouterPromotionCandidate) -> dict:
+    payload = {"kind": candidate.kind, "window": candidate.window}
+    content = getattr(candidate, "content", None)
+    if content is not None:
+        payload["content"] = [
+            _content_part_payload(part.model_dump(exclude_none=True))
+            for part in content
+        ]
+    return payload
+
+
+def _content_part_payload(part: dict) -> dict:
+    if part.get("type") != "image_url":
+        return part
+    return {
+        "type": "image_url",
+        "image_url": {"url": part["image_url"]["url"]},
+    }

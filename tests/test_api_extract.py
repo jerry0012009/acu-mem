@@ -1,13 +1,14 @@
 """Tests for the /api/v1/extract promotion-gate endpoint."""
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
 from pydantic import ValidationError
 
 from plugmem.api import dependencies as deps
-from plugmem.api.schemas import RouterPromotionCandidate
+from plugmem.api.schemas import RouterPromotionCandidate, RouterPromotionRequest
 from plugmem.inference import promotion as promo
 
 
@@ -22,6 +23,13 @@ class CannedLLM:
     def complete(self, messages, temperature=0, top_p=1.0, max_tokens=4096):
         self.calls.append({"messages": messages, "max_tokens": max_tokens})
         return self.response
+
+
+SMALL_PNG = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+/P1sAAAAASUVORK5CYII="
+)
 
 
 def _swap_llm(canned: CannedLLM):
@@ -140,7 +148,7 @@ def test_router_promotion_candidate_accepts_large_evidence_window():
 
 
 def test_router_promotion_candidate_accepts_controlled_multimodal_content():
-    image_url = "data:image/png;base64,AAAA"
+    image_url = SMALL_PNG
     candidate = RouterPromotionCandidate(
         kind="correction",
         window="The user selected the attached design.",
@@ -166,12 +174,52 @@ def test_router_promotion_candidate_rejects_remote_image_urls():
     "content",
     [
         [{"type": "text", "text": "text", "unexpected": True}],
-        [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "unexpected": True}}],
+        [{"type": "image_url", "image_url": {"url": SMALL_PNG, "unexpected": True}}],
     ],
 )
 def test_router_promotion_candidate_rejects_extra_content_fields(content):
     with pytest.raises(ValidationError):
         RouterPromotionCandidate(kind="correction", window="window", content=content)
+
+
+def test_router_promotion_candidate_rejects_invalid_image_base64():
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(
+            kind="correction",
+            window="window",
+            content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+        )
+
+
+def test_router_promotion_candidate_rejects_image_over_4_mib():
+    image = b"\x89PNG\r\n\x1a\n" + b"x" * (4 * 1024 * 1024 - 7)
+    encoded = base64.b64encode(image).decode()
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(
+            kind="correction",
+            window="window",
+            content=[{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}}],
+        )
+
+
+def test_router_promotion_request_rejects_images_over_8_mib_total():
+    encoded = []
+    for _ in range(3):
+        image = b"\x89PNG\r\n\x1a\n" + b"x" * (3 * 1024 * 1024 - 7)
+        encoded.append(base64.b64encode(image).decode())
+    with pytest.raises(ValidationError):
+        RouterPromotionRequest(
+            mode="promotion",
+            session_id="session",
+            candidates=[{
+                "kind": "correction",
+                "window": "window",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{value}"}}
+                    for value in encoded
+                ],
+            }],
+        )
 
 
 # ------------------------------------------------------------------ #
@@ -219,7 +267,7 @@ def test_scope_guidance_is_router_specific():
 
 
 def test_extractor_passes_router_multimodal_content_to_llm():
-    image_url = "data:image/jpeg;base64,AAAA"
+    image_url = SMALL_PNG
     candidate = RouterPromotionCandidate(
         kind="correction",
         window="The user selected the attached design.",

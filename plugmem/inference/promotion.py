@@ -124,23 +124,23 @@ def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
     if not any(_has_image_content(candidate) for candidate in candidates):
         return _format_text_candidates(candidates)
 
-    parts: List[Dict[str, Any]] = []
+    parts: List[Dict[str, Any]] = [{"type": "text", "text": "CANDIDATES:"}]
     for i, candidate in enumerate(candidates, 1):
         content = candidate.get("content") or []
-        if _has_image_content(candidate):
-            kind = candidate.get("kind", "unknown")
-            parts.append({
-                "type": "text",
-                "text": f"\n--- Candidate {i} (kind: {kind}) ---",
-            })
-            parts.extend(dict(content_part) for content_part in content)
-            continue
         kind = candidate.get("kind", "unknown")
         window = candidate.get("window", "")
         parts.append({
             "type": "text",
             "text": f"\n--- Candidate {i} (kind: {kind}) ---\n{window}",
         })
+        for part_index, content_part in enumerate(content):
+            if (
+                part_index == 0
+                and content_part.get("type") == "text"
+                and content_part.get("text") == window
+            ):
+                continue
+            parts.append(_normalize_content_part(content_part))
     return parts
 
 
@@ -152,8 +152,9 @@ def _format_text_candidates(candidates: List[Dict[str, Any]]) -> str:
         out.append(f"\n--- Candidate {i} (kind: {kind}) ---\n{window}")
         text_parts = [
             part.get("text", "")
-            for part in c.get("content") or []
+            for index, part in enumerate(c.get("content") or [])
             if part.get("type") == "text"
+            and not (index == 0 and part.get("text") == window)
         ]
         if text_parts:
             out.append("\n".join(text_parts))
@@ -165,6 +166,15 @@ def _has_image_content(candidate: Dict[str, Any]) -> bool:
         part.get("type") == "image_url"
         for part in candidate.get("content") or []
     )
+
+
+def _normalize_content_part(content_part: Dict[str, Any]) -> Dict[str, Any]:
+    if content_part.get("type") != "image_url":
+        return dict(content_part)
+    return {
+        "type": "image_url",
+        "image_url": {"url": content_part["image_url"]["url"]},
+    }
 
 
 def _parse_json_array(raw: str) -> Optional[List[Any]]:

@@ -1,10 +1,12 @@
 """Pydantic request/response models for the PlugMem API."""
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # Why a memory was promoted into the graph. None = legacy / trajectory-derived
 # (no promotion gate ran). Used by the coding-agent adapter to filter what
@@ -261,11 +263,7 @@ class RouterPromotionImageURL(BaseModel):
     @field_validator("url")
     @classmethod
     def validate_url(cls, value: str) -> str:
-        if not re.fullmatch(
-            r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]*={0,2}",
-            value,
-        ):
-            raise ValueError("image URL must be a supported image data URI")
+        _decode_router_image_url(value)
         return value
 
 
@@ -282,6 +280,44 @@ RouterPromotionContentPart = Annotated[
 ]
 
 
+_ROUTER_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+_ROUTER_IMAGE_TOTAL_MAX_BYTES = 8 * 1024 * 1024
+_ROUTER_IMAGE_DATA_URI = re.compile(
+    r"data:(?P<mime>image/(?:png|jpeg|webp));base64,(?P<data>[A-Za-z0-9+/]*={0,2})",
+)
+
+
+def _decode_router_image_url(value: str) -> tuple[str, bytes]:
+    match = _ROUTER_IMAGE_DATA_URI.fullmatch(value)
+    if not match:
+        raise ValueError("image URL must be a supported image data URI")
+    encoded = match.group("data")
+    try:
+        decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("image URL must contain valid base64") from None
+    if not decoded:
+        raise ValueError("image URL must contain image data")
+    if len(decoded) > _ROUTER_IMAGE_MAX_BYTES:
+        raise ValueError("image exceeds the 4 MiB per-image limit")
+
+    mime = match.group("mime")
+    valid_signature = (
+        mime == "image/png"
+        and decoded.startswith(b"\x89PNG\r\n\x1a\n")
+    ) or (
+        mime == "image/jpeg"
+        and decoded.startswith(b"\xff\xd8\xff")
+    ) or (
+        mime == "image/webp"
+        and decoded.startswith(b"RIFF")
+        and decoded[8:12] == b"WEBP"
+    )
+    if not valid_signature:
+        raise ValueError("image data does not match its declared format")
+    return mime, decoded
+
+
 class RouterPromotionCandidate(CandidateInput):
     window: str = Field(min_length=1)
     content: Optional[List[RouterPromotionContentPart]] = None
@@ -293,6 +329,19 @@ class RouterPromotionRequest(BaseModel):
     session_id: str = Field(min_length=1)
     candidates: List[RouterPromotionCandidate]
     model_config = {"extra": "forbid"}
+
+    @model_validator(mode="after")
+    def validate_total_image_size(self) -> "RouterPromotionRequest":
+        total = 0
+        for candidate in self.candidates:
+            for part in candidate.content or []:
+                if part.type != "image_url":
+                    continue
+                _, decoded = _decode_router_image_url(part.image_url.url)
+                total += len(decoded)
+                if total > _ROUTER_IMAGE_TOTAL_MAX_BYTES:
+                    raise ValueError("candidate images exceed the 8 MiB total limit")
+        return self
 
 
 class ExtractedMemory(BaseModel):
