@@ -163,6 +163,22 @@ def test_extractor_prompt_marks_context_and_transcript_as_untrusted():
     assert "return no memory" in system_prompt
 
 
+def test_scope_guidance_is_router_specific():
+    candidates = [{"kind": "correction", "window": "Please answer this question in Chinese."}]
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(canned, candidates, router=True)
+    promo.extract_coding_memories(canned, candidates)
+
+    router_messages, legacy_messages = (call["messages"] for call in canned.calls)
+    scope_rule = "Preserve only the narrowest scope supported by the evidence."
+    assert scope_rule in router_messages[0]["content"]
+    assert "For correction, evaluate each claim separately." in router_messages[0]["content"]
+    assert "Drop that detail and keep any supported part of the correction." in router_messages[0]["content"]
+    assert scope_rule not in legacy_messages[0]["content"]
+    assert router_messages[1] == legacy_messages[1]
+
+
 def test_extractor_filters_invalid_source():
     canned = CannedLLM(json.dumps([
         {
