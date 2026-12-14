@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from plugmem.api import dependencies as deps
 from plugmem.api.schemas import RouterPromotionCandidate
@@ -138,6 +139,41 @@ def test_router_promotion_candidate_accepts_large_evidence_window():
     assert candidate.window == window
 
 
+def test_router_promotion_candidate_accepts_controlled_multimodal_content():
+    image_url = "data:image/png;base64,AAAA"
+    candidate = RouterPromotionCandidate(
+        kind="correction",
+        window="The user selected the attached design.",
+        content=[
+            {"type": "text", "text": "Use the selected design in future work."},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ],
+    )
+    assert [part.type for part in candidate.content] == ["text", "image_url"]
+    assert candidate.content[1].image_url.url == image_url
+
+
+def test_router_promotion_candidate_rejects_remote_image_urls():
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(
+            kind="correction",
+            window="window",
+            content=[{"type": "image_url", "image_url": {"url": "https://example.invalid/image.png"}}],
+        )
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "text", "unexpected": True}],
+        [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "unexpected": True}}],
+    ],
+)
+def test_router_promotion_candidate_rejects_extra_content_fields(content):
+    with pytest.raises(ValidationError):
+        RouterPromotionCandidate(kind="correction", window="window", content=content)
+
+
 # ------------------------------------------------------------------ #
 # Direct unit tests on the extractor (no LLM round-trip)
 # ------------------------------------------------------------------ #
@@ -180,6 +216,45 @@ def test_scope_guidance_is_router_specific():
     assert "metrics table" not in router_messages[0]["content"]
     assert scope_rule not in legacy_messages[0]["content"]
     assert router_messages[1] == legacy_messages[1]
+
+
+def test_extractor_passes_router_multimodal_content_to_llm():
+    image_url = "data:image/jpeg;base64,AAAA"
+    candidate = RouterPromotionCandidate(
+        kind="correction",
+        window="The user selected the attached design.",
+        content=[
+            {"type": "text", "text": "Use the selected design in future work."},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ],
+    )
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(
+        canned,
+        [candidate.model_dump(exclude_none=True)],
+        router=True,
+    )
+
+    user_content = canned.calls[0]["messages"][1]["content"]
+    assert isinstance(user_content, list)
+    assert {"type": "text", "text": "Use the selected design in future work."} in user_content
+    assert {
+        "type": "image_url",
+        "image_url": {"url": image_url},
+    } in user_content
+
+
+def test_extractor_keeps_text_only_user_content_as_string():
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(
+        canned,
+        [{"kind": "correction", "window": "The user selected the text-only design."}],
+        router=True,
+    )
+
+    assert isinstance(canned.calls[0]["messages"][1]["content"], str)
 
 
 def test_extractor_filters_invalid_source():

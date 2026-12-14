@@ -1,9 +1,10 @@
 """Pydantic request/response models for the PlugMem API."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+import re
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # Why a memory was promoted into the graph. None = legacy / trajectory-derived
 # (no promotion gate ran). Used by the coding-agent adapter to filter what
@@ -244,8 +245,46 @@ class ExtractRequest(BaseModel):
     candidates: List[CandidateInput] = Field(default_factory=list)
 
 
+class RouterPromotionTextPart(BaseModel):
+    type: Literal["text"]
+    text: str
+
+    model_config = {"extra": "forbid"}
+
+
+class RouterPromotionImageURL(BaseModel):
+    url: str
+    detail: Optional[Literal["low", "high", "auto"]] = None
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        if not re.fullmatch(
+            r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]*={0,2}",
+            value,
+        ):
+            raise ValueError("image URL must be a supported image data URI")
+        return value
+
+
+class RouterPromotionImagePart(BaseModel):
+    type: Literal["image_url"]
+    image_url: RouterPromotionImageURL
+
+    model_config = {"extra": "forbid"}
+
+
+RouterPromotionContentPart = Annotated[
+    Union[RouterPromotionTextPart, RouterPromotionImagePart],
+    Field(discriminator="type"),
+]
+
+
 class RouterPromotionCandidate(CandidateInput):
     window: str = Field(min_length=1)
+    content: Optional[List[RouterPromotionContentPart]] = None
     model_config = {"extra": "forbid"}
 
 

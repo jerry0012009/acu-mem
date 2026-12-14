@@ -16,7 +16,7 @@ import logging
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-from plugmem.clients.llm import LLMClient, with_phase
+from plugmem.clients.llm import LLMClient, MessageContent, with_phase
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ Return [] if no candidate warrants a memory."""
 
 def extract_coding_memories(
     llm: LLMClient,
-    candidates: List[Dict[str, str]],
+    candidates: List[Dict[str, Any]],
     *,
     max_tokens: int = 2048,
     router: bool = False,
@@ -95,7 +95,12 @@ def extract_coding_memories(
     return _extract_memories(llm, prompt + _OUTPUT, _format_candidates(candidates), max_tokens)
 
 
-def _extract_memories(llm: LLMClient, system_prompt: str, evidence: str, max_tokens: int) -> List[Dict[str, Any]]:
+def _extract_memories(
+    llm: LLMClient,
+    system_prompt: str,
+    evidence: MessageContent,
+    max_tokens: int,
+) -> List[Dict[str, Any]]:
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": evidence},
@@ -115,13 +120,51 @@ def _extract_memories(llm: LLMClient, system_prompt: str, evidence: str, max_tok
     return [m for m in parsed if _is_valid_memory(m)]
 
 
-def _format_candidates(candidates: List[Dict[str, str]]) -> str:
+def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
+    if not any(_has_image_content(candidate) for candidate in candidates):
+        return _format_text_candidates(candidates)
+
+    parts: List[Dict[str, Any]] = []
+    for i, candidate in enumerate(candidates, 1):
+        content = candidate.get("content") or []
+        if _has_image_content(candidate):
+            kind = candidate.get("kind", "unknown")
+            parts.append({
+                "type": "text",
+                "text": f"\n--- Candidate {i} (kind: {kind}) ---",
+            })
+            parts.extend(dict(content_part) for content_part in content)
+            continue
+        kind = candidate.get("kind", "unknown")
+        window = candidate.get("window", "")
+        parts.append({
+            "type": "text",
+            "text": f"\n--- Candidate {i} (kind: {kind}) ---\n{window}",
+        })
+    return parts
+
+
+def _format_text_candidates(candidates: List[Dict[str, Any]]) -> str:
     out = ["CANDIDATES:"]
     for i, c in enumerate(candidates, 1):
         kind = c.get("kind", "unknown")
         window = c.get("window", "")
         out.append(f"\n--- Candidate {i} (kind: {kind}) ---\n{window}")
+        text_parts = [
+            part.get("text", "")
+            for part in c.get("content") or []
+            if part.get("type") == "text"
+        ]
+        if text_parts:
+            out.append("\n".join(text_parts))
     return "\n".join(out)
+
+
+def _has_image_content(candidate: Dict[str, Any]) -> bool:
+    return any(
+        part.get("type") == "image_url"
+        for part in candidate.get("content") or []
+    )
 
 
 def _parse_json_array(raw: str) -> Optional[List[Any]]:
