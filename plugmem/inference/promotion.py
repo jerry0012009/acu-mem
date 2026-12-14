@@ -135,6 +135,7 @@ def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
             window_match is not None
             and (
                 len(window_match[0]) > 1
+                or min(window_match[0]) != 0
                 or any(gap.strip("\n") for gap in window_match[1])
             )
         )
@@ -222,7 +223,7 @@ def _match_window_text_parts(
     for index, text in text_parts:
         position = window.find(text, cursor)
         if position < 0:
-            break
+            continue
         matched_indices.append(index)
         gaps.append(window[cursor:position])
         cursor = position + len(text)

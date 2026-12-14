@@ -354,6 +354,61 @@ def test_extractor_keeps_window_only_text_in_order_with_interleaved_content():
     ]
 
 
+@pytest.mark.parametrize(
+    ("window", "parts", "expected", "header"),
+    [
+        (
+            "after",
+            [
+                {"type": "image_url", "image_url": {"url": SMALL_PNG, "detail": "high"}},
+                {"type": "text", "text": "after"},
+            ],
+            ["[IMAGE]", "after"],
+            "\n--- Candidate 1 (kind: correction) ---",
+        ),
+        (
+            "before\nafter",
+            [
+                {"type": "text", "text": "before"},
+                {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+                {"type": "text", "text": "EXTRA"},
+                {"type": "text", "text": "after"},
+            ],
+            ["before", "[IMAGE]", "EXTRA", "after"],
+            "\n--- Candidate 1 (kind: correction) ---",
+        ),
+        (
+            "same",
+            [
+                {"type": "text", "text": "same"},
+                {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+                {"type": "text", "text": "same"},
+            ],
+            ["[IMAGE]", "same"],
+            "\n--- Candidate 1 (kind: correction) ---\nsame",
+        ),
+    ],
+)
+def test_extractor_keeps_single_and_late_matches_in_original_order(
+    window, parts, expected, header,
+):
+    canned = CannedLLM("[]")
+    promo.extract_coding_memories(
+        canned,
+        [{"kind": "correction", "window": window, "content": parts}],
+        router=True,
+    )
+
+    content = canned.calls[0]["messages"][1]["content"]
+    assert [
+        part.get("text", "[IMAGE]")
+        for part in content[1:]
+    ] == [
+        header,
+        *expected,
+    ]
+
+
 def test_extractor_keeps_text_only_user_content_as_string():
     canned = CannedLLM("[]")
 
