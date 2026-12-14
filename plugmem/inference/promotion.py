@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from plugmem.clients.llm import LLMClient, MessageContent, with_phase
 
@@ -129,13 +129,40 @@ def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
         content = candidate.get("content") or []
         kind = candidate.get("kind", "unknown")
         window = candidate.get("window", "")
+        window_match = _match_window_text_parts(content, window)
         duplicate_text_parts = _duplicate_window_text_parts(content, window)
-        parts.append({
-            "type": "text",
-            "text": f"\n--- Candidate {i} (kind: {kind}) ---\n{window}",
-        })
+        render_window_as_parts = (
+            window_match is not None
+            and (
+                len(window_match[0]) > 1
+                or any(gap.strip("\n") for gap in window_match[1])
+            )
+        )
+        header = f"\n--- Candidate {i} (kind: {kind}) ---"
+        if not render_window_as_parts:
+            header += f"\n{window}"
+        parts.append({"type": "text", "text": header})
+        if render_window_as_parts:
+            matched_indices, gaps = window_match
+            matched_position = 0
+            for part_index, content_part in enumerate(content):
+                if (
+                    matched_position < len(matched_indices)
+                    and part_index == matched_indices[matched_position]
+                ):
+                    gap = gaps[matched_position].strip("\n")
+                    if gap:
+                        parts.append({"type": "text", "text": gap})
+                    parts.append(_normalize_content_part(content_part))
+                    matched_position += 1
+                    continue
+                parts.append(_normalize_content_part(content_part))
+            gap = gaps[-1].strip("\n")
+            if gap:
+                parts.append({"type": "text", "text": gap})
+            continue
         for part_index, content_part in enumerate(content):
-            if part_index in duplicate_text_parts:
+            if part_index in (duplicate_text_parts or set()):
                 continue
             parts.append(_normalize_content_part(content_part))
     return parts
@@ -153,7 +180,7 @@ def _format_text_candidates(candidates: List[Dict[str, Any]]) -> str:
             part.get("text", "")
             for index, part in enumerate(content)
             if part.get("type") == "text"
-            and index not in duplicate_text_parts
+            and index not in (duplicate_text_parts or set())
         ]
         if text_parts:
             out.append("\n".join(text_parts))
@@ -170,19 +197,39 @@ def _has_image_content(candidate: Dict[str, Any]) -> bool:
 def _duplicate_window_text_parts(
     content: List[Dict[str, Any]],
     window: str,
-) -> set[int]:
+) -> Optional[set[int]]:
+    match = _match_window_text_parts(content, window)
+    if match is None:
+        return None
+    return set(match[0])
+
+
+def _match_window_text_parts(
+    content: List[Dict[str, Any]],
+    window: str,
+) -> Optional[Tuple[List[int], List[str]]]:
     text_parts = [
         (index, part.get("text", ""))
         for index, part in enumerate(content)
         if part.get("type") == "text"
     ]
     if not text_parts:
-        return set()
+        return None
 
-    for end in range(len(text_parts), 0, -1):
-        if "\n".join(text for _, text in text_parts[:end]) == window:
-            return {index for index, _ in text_parts[:end]}
-    return set()
+    cursor = 0
+    matched_indices: List[int] = []
+    gaps: List[str] = []
+    for index, text in text_parts:
+        position = window.find(text, cursor)
+        if position < 0:
+            break
+        matched_indices.append(index)
+        gaps.append(window[cursor:position])
+        cursor = position + len(text)
+    if not matched_indices:
+        return None
+    gaps.append(window[cursor:])
+    return matched_indices, gaps
 
 
 def _normalize_content_part(content_part: Dict[str, Any]) -> Dict[str, Any]:

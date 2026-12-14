@@ -316,14 +316,42 @@ def test_extractor_deduplicates_window_lines_but_keeps_extra_text_and_image_orde
     content = canned.calls[0]["messages"][1]["content"]
     assert content == [
         {"type": "text", "text": "CANDIDATES:"},
-        {
-            "type": "text",
-            "text": f"\n--- Candidate 1 (kind: correction) ---\n{window}",
-        },
+        {"type": "text", "text": "\n--- Candidate 1 (kind: correction) ---"},
+        *line_parts,
         {"type": "image_url", "image_url": {"url": SMALL_PNG}},
         {"type": "text", "text": "The user explicitly selected this convention."},
     ]
-    assert sum(window in part.get("text", "") for part in content if part["type"] == "text") == 1
+    rendered_text = "\n".join(part.get("text", "") for part in content if part["type"] == "text")
+    assert rendered_text.count(window) == 1
+
+
+def test_extractor_keeps_window_only_text_in_order_with_interleaved_content():
+    candidate = {
+        "kind": "correction",
+        "window": "WINDOW-ONLY\nbefore\nafter",
+        "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image_url", "image_url": {"url": SMALL_PNG}},
+            {"type": "text", "text": "after"},
+            {"type": "text", "text": "EXTRA"},
+        ],
+    }
+    canned = CannedLLM("[]")
+
+    promo.extract_coding_memories(canned, [candidate], router=True)
+
+    content = canned.calls[0]["messages"][1]["content"]
+    assert [
+        part.get("text", "[IMAGE]")
+        for part in content[1:]
+    ] == [
+        "\n--- Candidate 1 (kind: correction) ---",
+        "WINDOW-ONLY",
+        "before",
+        "[IMAGE]",
+        "after",
+        "EXTRA",
+    ]
 
 
 def test_extractor_keeps_text_only_user_content_as_string():
