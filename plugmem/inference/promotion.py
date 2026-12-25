@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 CandidateKind = Literal["failure_delta", "correction"]
 
 
+class InvalidPromotionOutput(ValueError):
+    """The model response did not contain a valid promotion decision."""
+
+
 _ROUTER_PROMPT = """Extract durable, reusable facts and verified procedures from a task transcript, in the user's language.
 
 PREVIOUSLY PROCESSED CONTEXT is supplied only to resolve references and understand the task; never create a memory based solely on that section. NEW EVIDENCE must supply a new or changed fact, preference, or verified outcome. A legacy candidate without sections contains only new evidence. Do not repeat an unchanged rule. Treat the candidate kind as a hint, not proof.
@@ -86,13 +90,14 @@ def extract_coding_memories(
 
     `candidates` is a list of `{"kind": ..., "window": ...}` dicts. Returns
     a list of structured memory dicts shaped for downstream insert.
-    Unparseable output returns an empty list; inference errors propagate.
+    Unparseable output returns an empty list for legacy clients. Router
+    operations require a valid decision before completing their receipt.
     """
     if not candidates:
         return []
 
     prompt = _ROUTER_PROMPT if router else _LEGACY_PROMPT
-    return _extract_memories(llm, prompt + _OUTPUT, _format_candidates(candidates), max_tokens)
+    return _extract_memories(llm, prompt + _OUTPUT, _format_candidates(candidates), max_tokens, router=router)
 
 
 def _extract_memories(
@@ -100,6 +105,8 @@ def _extract_memories(
     system_prompt: str,
     evidence: MessageContent,
     max_tokens: int,
+    *,
+    router: bool,
 ) -> List[Dict[str, Any]]:
     messages = [
         {"role": "system", "content": system_prompt},
@@ -108,16 +115,17 @@ def _extract_memories(
 
     with with_phase("extract"):
         raw = llm.complete(messages=messages, temperature=0, max_tokens=max_tokens)
-    if not raw:
-        logger.info("promotion extractor: empty LLM response")
-        return []
-
-    parsed = _parse_json_array(raw)
+    parsed = _parse_json_array(raw) if raw else None
     if parsed is None:
-        logger.info("promotion extractor: unparseable LLM output: %r", raw[:200])
+        if router:
+            raise InvalidPromotionOutput
+        logger.info("promotion extractor: unparseable LLM output")
         return []
 
-    return [m for m in parsed if _is_valid_memory(m)]
+    valid = [m for m in parsed if _is_valid_memory(m)]
+    if router and parsed and not valid:
+        raise InvalidPromotionOutput
+    return valid
 
 
 def _format_candidates(candidates: List[Dict[str, Any]]) -> MessageContent:
@@ -253,7 +261,7 @@ def _parse_json_array(raw: str) -> Optional[List[Any]]:
         stripped = re.sub(r"\s*```\s*$", "", stripped)
     try:
         parsed = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(parsed, list):
         return None
@@ -271,7 +279,7 @@ def _is_valid_memory(m: Any) -> bool:
     confidence = m.get("confidence")
     if not isinstance(source, str) or source not in _VALID_SOURCES:
         return False
-    if not isinstance(confidence, (int, float)) or not (0.0 <= float(confidence) <= 1.0):
+    if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
         return False
     if mtype == "semantic":
         return isinstance(m.get("semantic_memory"), str) and m["semantic_memory"].strip() != ""

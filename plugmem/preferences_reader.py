@@ -15,6 +15,19 @@ from urllib.parse import parse_qs, urlsplit
 
 KINDS = ("semantic", "procedural", "episodic")
 PAGE_SIZE = 10
+E5_NAMESPACE = "e5u8-761b726d-"
+
+
+def load_accounts(path: Path) -> dict[str, str]:
+    accounts = json.loads(path.read_text())
+    if not isinstance(accounts, dict) or any(
+        not re.fullmatch(r"[1-9][0-9]{0,17}", user)
+        or not isinstance(namespace, str)
+        or not re.fullmatch(r"[a-z0-9]{1,24}", namespace.removeprefix(E5_NAMESPACE))
+        for user, namespace in accounts.items()
+    ) or len({namespace.removeprefix(E5_NAMESPACE) for namespace in accounts.values()}) != len(accounts):
+        raise ValueError("Expected a one-to-one ACU account to tenant mapping")
+    return accounts
 
 
 def read_preferences(database, tenant, query):
@@ -153,10 +166,7 @@ def main():
     parser.add_argument("--accounts", required=True, type=Path)
     parser.add_argument("--socket", required=True, type=Path)
     args = parser.parse_args()
-    accounts = json.loads(args.accounts.read_text())
-    if any(not re.fullmatch(r"[1-9][0-9]{0,17}", user) or not re.fullmatch(r"[a-z0-9]{1,24}", tenant)
-           for user, tenant in accounts.items()) or len(set(accounts.values())) != len(accounts):
-        raise ValueError("Expected a one-to-one ACU account to tenant mapping")
+    accounts = load_accounts(args.accounts)
     if args.socket.is_socket():
         args.socket.unlink()
     with Reader(str(args.socket), Handler) as server:

@@ -18,10 +18,12 @@ from plugmem.api.schemas import (
 from plugmem.clients.acu import ACUInferenceError, acu_request_worker, current_acu_request
 from plugmem.core.batch_embedding import embed_structured
 from plugmem.core.memory import Memory
+from plugmem.inference.promotion import InvalidPromotionOutput
 from plugmem.inference.retrieving import get_new_subgoal
 from plugmem.graph_manager import GraphManager
 
 logger = logging.getLogger(__name__)
+lifecycle_logger = logging.getLogger("uvicorn.error.plugmem")
 router = APIRouter(prefix="/graphs", tags=["memories"], dependencies=[Depends(require_api_key)])
 
 
@@ -50,8 +52,13 @@ def promote_router_memories(body: RouterPromotionRequest) -> MemoryInsertRespons
     request = current_acu_request.get()
     if not request or not request.router_lifecycle:
         raise HTTPException(status_code=404, detail="Not found")
-    extracted = extract_candidates(body.candidates, router=True).memories
+    try:
+        extracted = extract_candidates(body.candidates, router=True).memories
+    except InvalidPromotionOutput:
+        lifecycle_logger.warning("acu_mem_promotion operation=%s invalid_output", request.operation_id)
+        raise ACUInferenceError(502, "Invalid Router promotion output") from None
     if not extracted:
+        lifecycle_logger.info("acu_mem_promotion operation=%s semantic_written=0 procedural_written=0", request.operation_id)
         return MemoryInsertResponse()
 
     structured = MemoryInsertRequest(
@@ -187,7 +194,15 @@ def _insert_structured(graph, body: MemoryInsertRequest, *, promotion: bool = Fa
             if request.disconnected.is_set():
                 raise ACUInferenceError(502, "Local embedding caller disconnected")
             request.graph_write_started = True
+            semantic_before = len(graph.semantic_nodes)
+            procedural_before = len(graph.procedural_nodes)
             graph.insert(mem)
+            lifecycle_logger.info(
+                "acu_mem_promotion operation=%s semantic_written=%d procedural_written=%d",
+                request.operation_id,
+                len(graph.semantic_nodes) - semantic_before,
+                len(graph.procedural_nodes) - procedural_before,
+            )
             return MemoryInsertResponse(stats=graph.storage.get_graph_stats(graph.graph_id))
 
     # Apply insertion duplicate-detection thresholds if provided

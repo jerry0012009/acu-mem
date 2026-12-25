@@ -82,11 +82,13 @@ def test_receipt_through_https_nginx_and_reverse_patch(tmp_path):
     receipt = f"{root}/users/101/operations/{operation}"
     auth = {"X-API-Key": router_key, "Authorization": f"Bearer {owner}"}
     calls = []
+    promoted = [{"type": "semantic", "semantic_memory": "Use pnpm here", "tags": ["package-manager"],
+                 "source": "correction", "confidence": 0.9}]
 
     with ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="plugmem-receipt-nginx-")))
         work.chmod(0o711)
-        relay = stack.enter_context(run_relay({"owner": {"acuToken": owner}}, calls, service_key))
+        relay = stack.enter_context(run_relay({"owner": {"acuToken": owner}}, calls, service_key, promotion=promoted))
         listener = stack.enter_context(socket.socket())
         listener.bind(("127.0.0.1", 0))
         upstream_port = listener.getsockname()[1]
@@ -187,6 +189,7 @@ http {{
         existing_routes()
         saved = save_memory()
         assert saved.status_code == 200
+        assert saved.json()["stats"]["semantic"] == 1
         model_calls = len(calls)
         assert model_calls > 0
         patch()

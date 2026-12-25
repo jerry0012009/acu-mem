@@ -54,7 +54,7 @@ for (const [name, caller] of Object.entries(callers)) {
 
 @contextmanager
 def run_relay(callers, calls, service_key, *, facts=FACTS, chat_model="fixture-chat",
-              embedding_model="fixture-embedding", on_receipt=None):
+              embedding_model="fixture-embedding", on_receipt=None, promotion=None):
     token_owners = {f"Bearer {caller['acuToken']}": name for name, caller in callers.items()}
     call_keys = {}
 
@@ -105,12 +105,15 @@ def run_relay(callers, calls, service_key, *, facts=FACTS, chat_model="fixture-c
                 if recovered and recovered != [facts[owner]]:
                     self.send_error(403)
                     return
-                content = (
-                    recovered[0] if recovered
-                    else '**Tags:** ["package-manager"]\n### Next Subgoal\nChoose a package manager'
-                )
+                if promotion is not None:
+                    content, kind = json.dumps(promotion), "promotion"
+                else:
+                    content = (
+                        recovered[0] if recovered
+                        else '**Tags:** ["package-manager"]\n### Next Subgoal\nChoose a package manager'
+                    )
+                    kind = "reason" if recovered else "plan"
                 response = {"choices": [{"message": {"content": content}}]}
-                kind = "reason" if recovered else "plan"
             else:
                 self.send_error(404)
                 return
@@ -211,7 +214,8 @@ def test_acu_persistent_chroma_recall_after_restart(tmp_path):
         assert result["procedural"] == f"Experience 0 (Proc Node 0): Check the repository lockfile. {FACTS[name]}"
         assert result["reasoning"] == FACTS[name]
         assert write_calls[name, "embedding"] > 0
-        assert read_calls[name, "embedding"] == 7
+        # Retrieve and reason each embed the query once. Replayed operations use their checkpoint.
+        assert read_calls[name, "embedding"] == 2
         assert read_calls[name, "plan"] == 1
         assert read_calls[name, "reason"] == 1
         summary = {kind: read_calls[name, kind] for kind in ("embedding", "plan", "reason")}

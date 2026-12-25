@@ -16,7 +16,7 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx
       - run: python -m pip install '.[dev]'
-      - run: python -m pytest -q tests/test_router_receipt_nginx.py tests/test_acu_billing.py tests/test_acu_ab_acceptance.py
+      - run: python -m pytest -q tests/test_router_receipt_nginx.py tests/test_acu_billing.py tests/test_acu_ab_acceptance.py tests/test_preferences_reader.py
   e5-admission:
     runs-on: ubuntu-latest
     steps:
