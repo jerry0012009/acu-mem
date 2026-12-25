@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import threading
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -51,16 +52,17 @@ class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(full.exception.status_code, 429)
             self.assertEqual(scheduler.counts["queue_rejected"], 1)
             scheduler.add("query", ["synthetic query"] * 2, 1.6)
+            scheduler.add("query", ["synthetic query"], 1.6)
             with self.assertRaises(HTTPException) as limited:
                 scheduler.add("query", ["synthetic query"], 1.6)
             self.assertEqual(limited.exception.status_code, 429)
             self.assertEqual(scheduler.counts["query_rate_limited"], 1)
 
-    async def test_query_refills_one_text_per_second_and_caps_at_two(self):
+    async def test_query_refills_two_texts_per_second_and_caps_at_three(self):
         with patch("e5_server.time.monotonic", return_value=100) as clock, patch("e5_server.pressure_trigger", return_value=None):
             scheduler = Scheduler(None)
-            for now, texts, expected in ((100, 2, 200), (100.9, 1, 429), (101, 1, 200),
-                                         (101.9, 1, 429), (102, 1, 200), (110, 2, 200), (110, 1, 429)):
+            for now, texts, expected in ((100, 2, 200), (100, 1, 200), (100.4, 1, 429), (100.5, 1, 200),
+                                         (100.9, 1, 429), (101, 1, 200), (110, 2, 200), (110, 1, 200), (110, 1, 429)):
                 with self.subTest(now=now, texts=texts):
                     clock.return_value = now
                     if expected == 200:
@@ -72,27 +74,38 @@ class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
                             scheduler.add("query", ["fixture"] * texts, 1.6)
                         self.assertEqual(limited.exception.status_code, expected)
 
-    async def test_query_priority_and_passage_deadline_still_apply(self):
-        order = []
+    async def test_query_finishes_while_passage_runs_and_cancellation_is_isolated(self):
+        started = threading.Event()
+        release = threading.Event()
 
         class FixtureModel:
             def encode(self, text, role, options, cancelled):
-                order.append(text)
+                if role == "passage":
+                    started.set()
+                    release.wait(3)
                 return [1.0] + [0.0] * 383, 3
 
         with patch("e5_server.pressure_trigger", return_value=None):
             scheduler = Scheduler(FixtureModel())
             expired = scheduler.add("passage", ["expired fixture"], 0)
             passage = scheduler.add("passage", ["passage fixture"], 12)
-            query = scheduler.add("query", ["query fixture"], 1.6)
-            worker = asyncio.create_task(scheduler.work())
+            workers = [asyncio.create_task(scheduler.work(role)) for role in scheduler.queues]
             try:
-                results = await asyncio.wait_for(asyncio.gather(expired.result, passage.result, query.result), 3)
-                self.assertEqual([status for status, _ in results], [504, 200, 200])
-                self.assertEqual(order, ["query fixture", "passage fixture"])
+                self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                self.assertEqual(await expired.result, (504, None))
+                query = scheduler.add("query", ["first", "second"], 1.6)
+                status, result = await asyncio.wait_for(query.result, 1)
+                self.assertEqual((status, result["usage"]["total_tokens"]), (200, 6))
+                self.assertFalse(passage.result.done())
+                scheduler.cancel(passage, "disconnect", 499)
+                self.assertTrue(passage.options.terminate)
+                self.assertEqual(await passage.result, (499, None))
+                self.assertEqual(scheduler.counts["disconnect_running"], 1)
             finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+                release.set()
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
 
     async def test_queued_pressure_and_shutdown_each_log_one_503(self):
         with patch("e5_server.pressure_trigger", return_value=None):
@@ -102,7 +115,7 @@ class PassageAdmissionTest(unittest.IsolatedAsyncioTestCase):
         with patch("e5_server.pressure_trigger", return_value=("mem_available_kib", 2)):
             with self.assertLogs("uvicorn.error.acu-mem-e5", level="WARNING") as logs:
                 scheduler.cancel(retiring, "shutdown", 503)
-                worker = asyncio.create_task(scheduler.work())
+                worker = asyncio.create_task(scheduler.work("query"))
                 try:
                     self.assertEqual(await asyncio.wait_for(queued.result, 1), (503, None))
                 finally:
@@ -163,7 +176,7 @@ class PressureAdmissionTest(unittest.TestCase):
                 return proc_open(path, *args, **kwargs)
 
             with patch.object(Path, "open", open_fixture), TestClient(app) as client:
-                worker = client.portal.start_task_soon(scheduler.work)
+                worker = client.portal.start_task_soon(scheduler.work, "query")
                 try:
                     request = {"model": MODEL, "input_type": "query", "input": ["synthetic reference"]}
                     response = client.post("/v1/embeddings", json=request)
@@ -258,7 +271,7 @@ class PressureAdmissionTest(unittest.TestCase):
         event = rejection(record)
         self.assertEqual((event["status"], event["stage"], event["gate"], event["reason"]),
                          (503, "transport", "transport", "concurrency_limit"))
-        self.assertEqual(event["query_text_tokens_available"], 2)
+        self.assertEqual(event["query_text_tokens_available"], 3)
         self.assertEqual(event["active"], 0)
 
     def encode(self, text, role, options, cancelled):

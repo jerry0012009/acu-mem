@@ -28,8 +28,8 @@ LOG = logging.getLogger("uvicorn.error.acu-mem-e5")
 MEMORY_PRESSURE_AVG10_LIMIT = 5
 IO_PRESSURE_AVG10_LIMIT = 12
 MIN_AVAILABLE_MEMORY_KIB = 4096 * 1024
-QUERY_BURST_TEXTS = 2
-QUERY_REFILL_TEXTS_PER_SECOND = 1
+QUERY_BURST_TEXTS = 3
+QUERY_REFILL_TEXTS_PER_SECOND = 2
 PRESSURE_COOLDOWN_SECONDS = 30
 
 
@@ -40,8 +40,9 @@ class Model:
                 if hashlib.file_digest(source, "sha256").hexdigest() != expected:
                     raise RuntimeError(f"unexpected digest for {name}")
         self.tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
+        self.tokenizer_lock = threading.Lock()
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
+        options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
         options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self.session = ort.InferenceSession(str(directory / "model_uint8.onnx"), sess_options=options,
@@ -49,8 +50,9 @@ class Model:
         self.names = {item.name for item in self.session.get_inputs()}
 
     def encode(self, text, role, options, cancelled):
-        self.tokenizer.enable_truncation(128 if role == "query" else 512)
-        tokens = self.tokenizer.encode(f"{role}: {text}").ids
+        with self.tokenizer_lock:
+            self.tokenizer.enable_truncation(128 if role == "query" else 512)
+            tokens = self.tokenizer.encode(f"{role}: {text}").ids
         if cancelled.is_set():
             return None
         ids = np.asarray([tokens], dtype=np.int64)
@@ -129,9 +131,8 @@ class Scheduler:
         self.model = model
         self.cgroup = cgroup
         self.active = set()
-        self.current = None
-        self.ready = asyncio.Event()
         self.queues = {"query": deque(), "passage": deque()}
+        self.ready = {role: asyncio.Event() for role in self.queues}
         self.counts = Counter()
         self.cooldown = 0.0
         self.last_pressure_trigger = None
@@ -200,7 +201,7 @@ class Scheduler:
         job = Job(role, texts, now + budget, asyncio.get_running_loop().create_future())
         self.active.add(job)
         self.queues[role].append(job)
-        self.ready.set()
+        self.ready[role].set()
         return job
 
     def finish(self, job, code, value=None):
@@ -214,10 +215,9 @@ class Scheduler:
         if code == 503:
             LOG.warning(self.rejection_log("dispatch" if reason == "pressure" else "shutdown", job.role))
         job.cancelled.set()
-        if self.current is job:
+        if job.options is not None:
             self.counts[reason + "_running"] += 1
-            if job.options is not None:
-                job.options.terminate = True
+            job.options.terminate = True
         else:
             self.counts[reason + "_queued"] += 1
             if job in self.queues[job.role]:
@@ -229,12 +229,13 @@ class Scheduler:
             await asyncio.sleep(0.25)
             self.status()
 
-    async def work(self):
+    async def work(self, role):
+        queue = self.queues[role]
+        ready = self.ready[role]
         while True:
-            await self.ready.wait()
-            queue = self.queues["query"] or self.queues["passage"]
+            await ready.wait()
             if not queue:
-                self.ready.clear()
+                ready.clear()
                 continue
             job = queue.popleft()
             if time.monotonic() >= job.deadline:
@@ -244,7 +245,6 @@ class Scheduler:
             if status != "open":
                 self.cancel(job, status, 503)
                 continue
-            self.current = job
             job.options = ort.RunOptions()
             try:
                 value = await asyncio.to_thread(self.model.encode, job.texts[len(job.vectors)], job.role,
@@ -257,7 +257,6 @@ class Scheduler:
                     self.finish(job, 502)
                 continue
             finally:
-                self.current = None
                 job.options = None
             if job.cancelled.is_set():
                 self.counts["completed_after_cancel"] += 1
@@ -356,7 +355,7 @@ async def serve(directory, socket_path):
             socket_path.unlink()
         listener.bind(str(socket_path))
         os.chmod(socket_path, 0o600)
-        worker = asyncio.create_task(scheduler.work())
+        workers = [asyncio.create_task(scheduler.work(role)) for role in scheduler.queues]
         guard = asyncio.create_task(scheduler.watch())
         app = create_app(scheduler)
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, limit_concurrency=16, timeout_keep_alive=1,
@@ -370,9 +369,10 @@ async def serve(directory, socket_path):
             transport_log.removeFilter(concurrency_log)
             for job in tuple(scheduler.active):
                 scheduler.cancel(job, "shutdown", 503)
-            worker.cancel()
+            for worker in workers:
+                worker.cancel()
             guard.cancel()
-            await asyncio.gather(worker, guard, return_exceptions=True)
+            await asyncio.gather(*workers, guard, return_exceptions=True)
             socket_path.unlink(missing_ok=True)
 
 
