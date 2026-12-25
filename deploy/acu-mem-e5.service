@@ -14,7 +14,7 @@ Restart=on-failure
 RestartSec=15s
 TimeoutStopSec=8s
 Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false RAYON_NUM_THREADS=1
-CPUQuota=100%
+CPUQuota=200%
 CPUWeight=10
 Nice=15
 MemoryHigh=850M
