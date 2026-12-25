@@ -179,7 +179,8 @@ def test_chat_waits_for_router_recovery_with_one_original_model_step(acu_app, re
     assert len(attempts) == len(relay) == 1
 
 
-def test_router_promotion_and_recall_are_isolated_and_idempotent(acu_app, relay, monkeypatch, tmp_path):
+def test_router_promotion_and_recall_are_isolated_and_idempotent(acu_app, relay, monkeypatch, tmp_path, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error.plugmem")
     router_key = "synthetic-router-lifecycle-key-fixture"
     accounts = tmp_path / "accounts.json"
     accounts.write_text('{"101":"one","102":"two"}')
@@ -247,6 +248,51 @@ def test_router_promotion_and_recall_are_isolated_and_idempotent(acu_app, relay,
         assert client.post(f"{base}/102/retrieve", headers=second, json=query).json()["variables"] == {}
         assert client.get("/api/v1/graphs/router", headers=headers("two")).status_code == 404
         assert all(call[0] == first["Authorization"] for call in relay)
+    results = [record.getMessage() for record in caplog.records if record.name == "uvicorn.error.plugmem"]
+    assert sum("semantic_written=1 procedural_written=0" in result for result in results) == 1
+    assert sum("semantic_selected=1 procedural_selected=0" in result for result in results) == 1
+    assert sum("semantic_selected=0 procedural_selected=0" in result for result in results) == 2
+    assert all("pnpm" not in result and router_key not in result for result in results)
+
+
+@pytest.mark.parametrize("model_output", [
+    "model echoed private transcript text",
+    '[{"type":"unknown","text":"model echoed private transcript text"}]',
+    '[{"type":"semantic","semantic_memory":"model echoed private transcript text",'
+    '"tags":{},"confidence":0.9,"source":"correction"}]',
+])
+def test_invalid_router_promotion_is_unavailable_without_replay(
+    acu_app, relay, monkeypatch, tmp_path, caplog, model_output,
+):
+    key = "synthetic-router-lifecycle-key-fixture"
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text('{"101":"one"}')
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "rejected-promotion-chroma"))
+    caplog.set_level("INFO")
+    original_post = requests.Session.post
+
+    def provider(session, url, **kwargs):
+        response = original_post(session, url, **kwargs)
+        response._content = json_module.dumps({"choices": [{"message": {"content": model_output}}]}).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "post", provider)
+    caller = headers("one") | {"X-API-Key": key}
+    base = "/api/v1/internal/router/users/101"
+    lesson = promotion("fixture-session", correction("Use a fixture-specific convention"))
+    with TestClient(acu_app) as client:
+        failed = client.post(f"{base}/memories", headers=caller, json=lesson)
+        assert failed.status_code == 502
+        assert failed.json() == {"detail": "Invalid Router promotion output"}
+        receipt = client.get(f"{base}/operations/{caller['Idempotency-Key']}", headers=caller)
+        assert receipt.json() == {"state": "reserved"}
+        assert client.post(f"{base}/memories", headers=caller, json=lesson).status_code == 409
+        assert client.get("/api/v1/graphs", headers=headers("one")).json() == {"graphs": []}
+    assert len(relay) == 1
+    assert "model echoed private transcript text" not in caplog.text
 
 
 def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch, tmp_path):
