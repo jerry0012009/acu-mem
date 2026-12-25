@@ -49,7 +49,7 @@ class ACURequestMiddleware:
         self.app = app
         self.local_recalls = CapacityLimiter(4)
         self.local_writes = CapacityLimiter(1)
-        self.next_learning = 0.0
+        self.next_learning = {}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith("/api/v1/"):
@@ -89,7 +89,7 @@ class ACURequestMiddleware:
             if scope["method"] != ("POST" if router_path else "GET"):
                 await JSONResponse({"detail": "Method not allowed"}, status_code=405)(scope, receive, send)
                 return
-            tenant = config.router_accounts.get(router_match[1])
+            tenant = config.router_tenant(router_match[1], [value for name, value in headers if name == b"x-acu-mem-enrollment"])
             if tenant is None:
                 await JSONResponse({"detail": "ACU Router graph unavailable"}, status_code=404)(scope, receive, send)
                 return
@@ -108,7 +108,7 @@ class ACURequestMiddleware:
         if compare_digest(config.service_key.removeprefix("sk-"), caller[3:]):
             await JSONResponse({"detail": "A distinct caller ACU Token is required"}, status_code=401)(scope, receive, send)
             return
-        local_embedding = tenant in config.local_embedding_tenants
+        local_embedding = config.uses_local_embedding(tenant)
         if local_embedding and not (router_path or router_operation or _receipt_path.fullmatch(scope["path"])):
             await JSONResponse({"detail": "Local embedding pilot uses Router lifecycle routes"}, status_code=404)(scope, receive, send)
             return
@@ -189,7 +189,6 @@ class ACURequestMiddleware:
         headers = scope.get("headers", [])
         keys = [value for name, value in headers if name == b"x-api-key"]
         graph = "router"
-        tenant = config.router_accounts.get(user)
 
         async def reply(code, data):
             await JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})(scope, receive, send)
@@ -197,6 +196,7 @@ class ACURequestMiddleware:
         if not config.router_key or len(keys) != 1 or not compare_digest(keys[0], config.router_key.encode("ascii")):
             await reply(401, {"detail": "A Router API key is required"})
             return
+        tenant = config.router_tenant(user, [value for name, value in headers if name == b"x-acu-mem-enrollment"])
         if not tenant:
             await reply(404, {"detail": "ACU Router graph unavailable"})
             return
@@ -268,7 +268,7 @@ class ACURequestMiddleware:
                 (name, value) for name, value in headers
                 if name not in {b"authorization", b"x-api-key", b"idempotency-key"} and not name.startswith(b"x-acu-")
             ]}
-            if tenant in config.local_embedding_tenants:
+            if config.uses_local_embedding(tenant):
                 request.embedding_role = "passage"
             await self.run_operation(sanitized, receive, send_private, config, request, headers,
                                      graph_path=f"/api/v1/graphs/{graph}/promotion", idle_scope=(user, graph))
@@ -340,11 +340,12 @@ class ACURequestMiddleware:
             existing = await to_thread.run_sync(ledger.operation_status, operation, caller_mac)
             if existing is None:
                 now = monotonic()
-                if now < self.next_learning:
+                next_learning = self.next_learning.get(request.tenant, 0.0)
+                if now < next_learning:
                     await JSONResponse({"detail": "Local embedding lifecycle is busy", "code": "acu_mem_learning_busy"},
-                                       status_code=429, headers={"Retry-After": str(ceil(self.next_learning - now))})(scope, receive, send)
+                                       status_code=429, headers={"Retry-After": str(ceil(next_learning - now))})(scope, receive, send)
                     return
-                self.next_learning = now + _pilot_learning_interval_seconds
+                self.next_learning[request.tenant] = now + _pilot_learning_interval_seconds
         state, result, step_count = await to_thread.run_sync(ledger.begin, operation, caller_mac, request_hash, pilot_learning)
         if state == "conflict":
             await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)
