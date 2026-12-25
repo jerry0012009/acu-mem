@@ -214,7 +214,8 @@ def test_acu_persistent_chroma_recall_after_restart(tmp_path):
         assert result["procedural"] == f"Experience 0 (Proc Node 0): Check the repository lockfile. {FACTS[name]}"
         assert result["reasoning"] == FACTS[name]
         assert write_calls[name, "embedding"] > 0
-        assert read_calls[name, "embedding"] == 7
+        # Retrieve and reason each embed the query once. Replayed operations use their checkpoint.
+        assert read_calls[name, "embedding"] == 2
         assert read_calls[name, "plan"] == 1
         assert read_calls[name, "reason"] == 1
         summary = {kind: read_calls[name, kind] for kind in ("embedding", "plan", "reason")}
