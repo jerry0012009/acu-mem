@@ -7,6 +7,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 LOCAL_EMBEDDING_MODEL = "local/multilingual-e5-small-u8-761b726d"
+ROUTER_E5_PREFIX = "private-"
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,19 @@ class ACUConfig:
     router_key: str = field(default="", repr=False)
     router_accounts: dict[str, str] = field(default_factory=dict)
     local_embedding_tenants: frozenset[str] = frozenset()
+
+    def router_tenant(self, user: str, enrollment: list[bytes]) -> str | None:
+        tenant = self.router_accounts.get(user)
+        if not enrollment:
+            return tenant
+        if enrollment != [b"local-e5-v1"]:
+            return None
+        if tenant is not None:
+            return tenant if tenant in self.local_embedding_tenants else None
+        return ROUTER_E5_PREFIX + user
+
+    def uses_local_embedding(self, tenant: str) -> bool:
+        return tenant.startswith(ROUTER_E5_PREFIX) or tenant in self.local_embedding_tenants
 
     @classmethod
     def parse(

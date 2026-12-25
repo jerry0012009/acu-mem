@@ -370,6 +370,70 @@ def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch,
         assert len(local_calls) == before_rollback
 
 
+def test_router_enrollment_is_scoped_local_and_reversible(acu_app, relay, monkeypatch, tmp_path):
+    from plugmem.config import LOCAL_EMBEDDING_MODEL
+
+    accounts = tmp_path / "router-accounts.json"
+    accounts.write_text('{"101":"one","102":"two"}')
+    router_key = "synthetic-router-lifecycle-key-fixture"
+    monkeypatch.setenv("PLUGMEM_ROUTER_KEY", router_key)
+    monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
+    monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
+    monkeypatch.setenv("CHROMA_MODE", "persistent")
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
+    deps.reset_singletons()
+    chat = requests.Session.post
+    roles = []
+
+    def extract(session, url, **kwargs):
+        assert url.endswith("/chat/completions")
+        response = chat(session, url, **kwargs)
+        set_extraction(response, semantic("Use the private package manager", "packages"))
+        return response
+
+    async def embed(client, url, *, content, headers):
+        payload = json_module.loads(content)
+        assert url == PRIVATE_BASE + "/embeddings" and payload["model"] == LOCAL_EMBEDDING_MODEL
+        inputs = payload["input"] if isinstance(payload["input"], list) else [payload["input"]]
+        roles.extend(text.split(":")[0] for text in inputs)
+        return httpx.Response(200, json={"model": LOCAL_EMBEDDING_MODEL, "data": [
+            {"index": index, "embedding": [1.0] + [0.0] * 383} for index, _ in enumerate(inputs)
+        ]})
+
+    monkeypatch.setattr(requests.Session, "post", extract)
+    monkeypatch.setattr(httpx.AsyncClient, "post", embed)
+    base = "/api/v1/internal/router/users"
+    caller = headers("one") | {"X-API-Key": router_key}
+    enrolled = caller | {"X-ACU-Mem-Enrollment": "local-e5-v1"}
+    lesson = promotion("private-session", correction("Remember the private package manager"))
+    query = {"observation": "Which package manager?"}
+    receipt = f"{base}/103/operations/{caller['Idempotency-Key']}"
+    with TestClient(acu_app) as client:
+        for invalid in (caller, caller | {"X-ACU-Mem-Enrollment": "other"},
+                        [*enrolled.items(), ("X-ACU-Mem-Enrollment", "local-e5-v1")]):
+            assert client.post(f"{base}/103/memories", headers=invalid, json=lesson).status_code == 404
+        assert client.get(receipt, headers=enrolled | {"X-API-Key": TENANT_KEYS["one"]}).status_code == 401
+        assert client.post(f"{base}/102/memories", headers=enrolled, json=lesson).status_code == 404
+        assert not relay and not roles
+        learned = client.post(f"{base}/103/memories", headers=enrolled, json=lesson)
+        assert learned.status_code == 200 and set(roles) == {"passage"}
+        assert client.get(receipt, headers=enrolled).json() == {"state": "completed"}
+        assert client.get(receipt, headers=caller).status_code == 404
+        assert client.post(f"{base}/103/retrieve", headers=caller, json=query).status_code == 404
+        assert client.post(f"{base}/104/retrieve", headers=enrolled, json=query).json()["variables"] == {}
+        assert client.post(f"{base}/101/memories", headers=enrolled, json=lesson).status_code == 200
+        assert ("one", True) in deps._acu_graph_managers
+        assert len(deps.get_config().acu.tenant_keys) == len(TENANT_KEYS)
+    deps.reset_singletons()
+    with TestClient(acu_app) as client:
+        roles.clear()
+        assert client.post(f"{base}/103/memories", headers=enrolled, json=lesson).json() == learned.json()
+        assert not roles
+        recalled = client.post(f"{base}/103/retrieve", headers=enrolled | {"Idempotency-Key": str(uuid4())}, json=query)
+        assert "private package manager" in recalled.json()["variables"]["semantic_memory"]
+        assert set(roles) == {"query"}
+
+
 @pytest.mark.parametrize("archive_failure", [None, "lookup", "retrieve", "merge"])
 def test_standard_e5_recall_merges_archive_without_crossing_tenants(
     acu_app, relay, monkeypatch, tmp_path, archive_failure,
@@ -929,7 +993,7 @@ def test_missing_credentials_and_deferred_work_fail_closed(acu_app, relay):
     assert not relay
 
 
-@pytest.mark.parametrize("local", [False, True])
+@pytest.mark.parametrize("local", [False, True, "enrolled"])
 def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay, monkeypatch, tmp_path, local):
     from plugmem.config import LOCAL_EMBEDDING_MODEL
 
@@ -940,6 +1004,8 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
     monkeypatch.setenv("PLUGMEM_ROUTER_ACCOUNTS_FILE", str(accounts))
     if local:
         monkeypatch.setenv("PLUGMEM_LOCAL_EMBEDDING_TENANTS", "one")
+    if local == "enrolled":
+        accounts.write_text('{"102":"one"}')
     deps.reset_singletons()
     operation = "00000000-0000-4000-8000-000000000001"
     grant = "ig1." + "fixture-grant-" * 4
@@ -950,6 +1016,8 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
     scope = {"user_id": "101", "graph_id": "router", "operation_id": operation, "payload_sha256": sha256(raw).hexdigest()}
     auth = {"X-API-Key": router_key, "X-ACU-Mem-Idle-Grant": grant, "Idempotency-Key": operation,
             "Content-Type": "application/json"}
+    if local == "enrolled":
+        auth["X-ACU-Mem-Enrollment"] = "local-e5-v1"
     calls = []
     revoked = False
 
@@ -1002,6 +1070,9 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
     with TestClient(acu_app) as client:
         original = {"X-API-Key": router_key, "Authorization": f"Bearer {CALLER_TOKENS['one']}"}
         mint = scope | {"token_id": "201", "request_id": "fixture-original", "not_before": 21600}
+        if local == "enrolled":
+            assert client.post(f"{base}/idle/grants", headers=original, json=mint).status_code == 404
+            original["X-ACU-Mem-Enrollment"] = "local-e5-v1"
         assert client.post(f"{base}/idle/grants", headers=original, json=mint).json() == {"grant": grant}
         assert client.post(route, headers=auth | original, content=raw).status_code == 401
         assert client.post(route, headers=auth, content=raw + b" ").status_code == 403
@@ -1012,6 +1083,10 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
         assert accepted.status_code == 200, accepted.text
         assert calls == ["8a71d52b-12f6-4673-9809-8cadb6def60d"]
         assert client.get(receipt, headers=auth).json() == {"state": "completed"}
+        if local == "enrolled":
+            disabled = {key: value for key, value in auth.items() if key != "X-ACU-Mem-Enrollment"}
+            assert client.get(receipt, headers=disabled).status_code == 404
+            assert client.post(route, headers=disabled, content=raw).status_code == 404
         assert client.get(receipt, headers=auth | {"X-ACU-Mem-Idle-Grant": grant + "wrong"}).status_code == 404
         assert client.get(receipt, headers=original).status_code == 401
         recorded = calls.copy()
