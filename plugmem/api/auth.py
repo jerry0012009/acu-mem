@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from hashlib import sha256
 from hmac import compare_digest
@@ -32,6 +33,45 @@ _idle_path = re.compile(rf"/api/v1/internal/router/users/([1-9][0-9]{{0,17}})/id
 _max_operation_bytes = 16 * 1024 * 1024
 _learning_retry_protocol = "acu-mem-learning-retry-v1"
 _pilot_learning_interval_seconds = 60
+lifecycle_logger = logging.getLogger("uvicorn.error.plugmem")
+
+
+def _log_router_operation(request: ACURequest, endpoint: str, *, idle: bool = False) -> None:
+    stats = request.stats
+    elapsed_ms = round((monotonic() - stats.started) * 1000)
+    outcome = stats.outcome
+    if outcome is None:
+        if stats.status == 409:
+            outcome = "conflict"
+        elif request.operation_id is None:
+            outcome = "gate_rejected" if stats.status < 500 else "unavailable"
+        elif request.graph_write_started:
+            outcome = "write_failed"
+        else:
+            outcome = "inference_failed" if request.step else "request_failed"
+    if request.operation_id is None:
+        lifecycle_logger.info(
+            "acu_mem_%s outcome=%s trigger=%s status=%d elapsed_ms=%d",
+            "recall" if endpoint == "retrieve" else "promotion", outcome,
+            "online" if endpoint == "retrieve" else "idle" if idle else "compact", stats.status, elapsed_ms,
+        )
+    elif endpoint == "retrieve":
+        lifecycle_logger.info(
+            "acu_mem_recall operation=%s semantic_selected=%d procedural_selected=%d "
+            "history_semantic_selected=%d history_procedural_selected=%d "
+            "outcome=%s injection_ready=%d status=%d elapsed_ms=%d",
+            request.operation_id, stats.semantic_selected, stats.procedural_selected,
+            stats.history_semantic_selected, stats.history_procedural_selected,
+            outcome, stats.injection_ready, stats.status, elapsed_ms,
+        )
+    else:
+        lifecycle_logger.info(
+            "acu_mem_promotion operation=%s semantic_written=%d procedural_written=%d "
+            "outcome=%s trigger=%s candidates=%d extracted=%d status=%d elapsed_ms=%d",
+            request.operation_id, stats.semantic_written, stats.procedural_written,
+            outcome, "idle" if idle else "compact", stats.candidates, stats.extracted,
+            stats.status, elapsed_ms,
+        )
 
 
 def _json_contains_secret(raw: bytes, bearer: str, service_key: str) -> bool:
@@ -121,6 +161,7 @@ class ACURequestMiddleware:
 
         async def send_without_credentials(message):
             if message["type"] == "http.response.start":
+                request.stats.status = message["status"]
                 request.revoke()
                 message = {**message, "headers": [
                     (name, value) for name, value in message.get("headers", []) if name != b"cache-control"
@@ -183,6 +224,8 @@ class ACURequestMiddleware:
         finally:
             request.revoke()
             current_acu_request.reset(marker)
+            if router_path:
+                _log_router_operation(request, router_path[2])
 
     async def idle(self, scope, receive, send, config, match):
         user, endpoint, receipt = match.groups()
@@ -226,6 +269,7 @@ class ACURequestMiddleware:
 
         async def send_private(message):
             if message["type"] == "http.response.start":
+                request.stats.status = message["status"]
                 request.revoke()
                 message = {**message, "headers": [
                     (name, value) for name, value in message.get("headers", []) if name != b"cache-control"
@@ -273,10 +317,13 @@ class ACURequestMiddleware:
             await self.run_operation(sanitized, receive, send_private, config, request, headers,
                                      graph_path=f"/api/v1/graphs/{graph}/promotion", idle_scope=(user, graph))
         except ACUInferenceError as error:
+            request.stats.status = error.status
             await reply(error.status, {"detail": str(error)})
         finally:
             request.revoke()
             current_acu_request.reset(marker)
+            if endpoint == "memories":
+                _log_router_operation(request, endpoint, idle=True)
 
     async def run_operation(self, scope, receive, send, config, request, headers, graph_path=None, idle_scope=None):
         ids = [value.decode("ascii", errors="replace") for name, value in headers if name == b"idempotency-key"]
@@ -288,6 +335,8 @@ class ACURequestMiddleware:
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
+                request.stats.outcome = "disconnected"
+                request.stats.status = 499
                 return
             body.extend(message.get("body", b""))
             if len(body) > _max_operation_bytes:
@@ -309,6 +358,7 @@ class ACURequestMiddleware:
             except ValidationError:
                 await JSONResponse({"detail": "Invalid Router promotion request"}, status_code=422)(scope, receive, send)
                 return
+            request.stats.candidates = len(promotion.candidates)
             local_write = bool(promotion.candidates) and request.embedding_role == "passage"
         if local_write:
             try:
@@ -351,6 +401,7 @@ class ACURequestMiddleware:
             await JSONResponse({"detail": "ACU operation ID is already bound"}, status_code=409)(scope, receive, send)
             return
         if state == "existing":
+            request.stats.outcome = "duplicate" if result is not None else "reserved"
             response = Response(result, media_type="application/json") if result is not None else JSONResponse({
                 "detail": "ACU operation was already reserved and its result is unavailable",
                 "state": "operation_result_unavailable", "step_count": step_count,
@@ -376,6 +427,8 @@ class ACURequestMiddleware:
         async def checkpoint_response(message):
             nonlocal response_start
             if message["type"] == "http.response.start":
+                if request.disconnected.is_set() and message["status"] != 200:
+                    request.stats.outcome = "disconnected"
                 request.revoke()
                 if message["status"] == 200:
                     response_start = message

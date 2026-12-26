@@ -18,6 +18,24 @@ local writer admission. Empty extraction results skip embeddings, graph creation
 and insertion. Both empty results receive a completed receipt. The general
 `/extract` and graph memory APIs retain their contracts.
 
+## Reading the lifecycle logs
+
+Each authenticated Router attempt logs `status`, `outcome` and `elapsed_ms`
+without transcript, memory, model output or credentials. Count fresh operations
+separately from `duplicate` (cached response), `reserved` (no result yet),
+`conflict` and `gate_rejected`. Replays do not repeat write or selection counts.
+
+- `acu_mem_promotion` distinguishes `idle` from `compact`, counts candidates,
+  validated extractions and new semantic/procedural nodes. `no_candidates`
+  means no model call; `empty_decision` means a valid empty array, not a
+  parsing error or a known reason for the model's choice. `invalid_output`,
+  `inference_failed` and `write_failed` are not successful skips. A failed
+  write does not establish whether storage was partially updated.
+- `acu_mem_recall` reports live and history selections separately. `hit` and
+  `injection_ready=1` mean non-placeholder content was available to Router.
+  `miss` and `no_graph` distinguish an empty result from an absent graph.
+  Only Router can confirm whether it injected the returned content.
+
 ## Cutover
 
 Upgrade PlugMem before Router. Existing short promotion candidates remain valid.

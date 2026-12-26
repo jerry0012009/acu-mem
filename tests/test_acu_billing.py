@@ -252,7 +252,12 @@ def test_router_promotion_and_recall_are_isolated_and_idempotent(acu_app, relay,
     assert sum("semantic_written=1 procedural_written=0" in result for result in results) == 1
     assert sum("semantic_selected=1 procedural_selected=0" in result for result in results) == 1
     assert sum("semantic_selected=0 procedural_selected=0" in result for result in results) == 2
-    assert all("pnpm" not in result and router_key not in result for result in results)
+    assert any("outcome=written trigger=compact candidates=1 extracted=1 status=200" in result for result in results)
+    assert any("outcome=hit injection_ready=1 status=200" in result for result in results)
+    assert any("outcome=no_graph injection_ready=0 status=200" in result for result in results)
+    assert all(re.search(r"elapsed_ms=\d+$", result) for result in results)
+    for private in ("pnpm", query["observation"], lesson["session_id"], router_key, SERVICE_KEY, *CALLER_TOKENS.values()):
+        assert all(private not in result for result in results)
 
 
 @pytest.mark.parametrize("model_output", [
@@ -293,6 +298,8 @@ def test_invalid_router_promotion_is_unavailable_without_replay(
         assert client.get("/api/v1/graphs", headers=headers("one")).json() == {"graphs": []}
     assert len(relay) == 1
     assert "model echoed private transcript text" not in caplog.text
+    assert caplog.text.count("outcome=invalid_output trigger=compact candidates=1 extracted=0 status=502") == 1
+    assert "outcome=reserved trigger=compact status=409" in caplog.text
 
 
 def test_local_embedding_pilot_namespaces_and_roles(acu_app, relay, monkeypatch, tmp_path):
@@ -529,10 +536,11 @@ def test_standard_e5_recall_merges_archive_without_crossing_tenants(
 
 
 @pytest.mark.parametrize("followup", ["success", "write_failure", "graph_change", "disconnect"])
-def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, monkeypatch, tmp_path, followup):
+def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, monkeypatch, tmp_path, followup, caplog):
     from plugmem.clients.acu import current_acu_request
     from plugmem.config import LOCAL_EMBEDDING_MODEL
 
+    caplog.set_level("INFO", logger="uvicorn.error.plugmem")
     router_key = "synthetic-router-lifecycle-key-fixture"
     accounts = tmp_path / "accounts.json"
     accounts.write_text('{"101":"one","102":"two"}')
@@ -601,6 +609,10 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         finally:
             release.set()
         assert pending.result(timeout=10).status_code == 503
+        assert "outcome=gate_rejected trigger=compact status=429" in caplog.text
+        failure = "disconnected" if followup == "disconnect" else "inference_failed"
+        assert f"outcome={failure} trigger=compact candidates=1 extracted=1 status=503" in caplog.text
+        assert "outcome=miss injection_ready=0 status=200" in caplog.text
         assert not any(graph.storage.get_graph_stats("router").values())
         if followup == "disconnect":
             assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
@@ -623,6 +635,8 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
         learned = client.post(path + "/memories", headers=caller, json=lesson)
         if followup in ("write_failure", "graph_change"):
             assert learned.status_code == (503 if followup == "write_failure" else 409), learned.text
+            outcome = "write_failed" if followup == "write_failure" else "conflict"
+            assert f"outcome={outcome} trigger=compact candidates=1 extracted=1" in caplog.text
             assert chat_keys == prior_chat_keys
             count = len(chat_keys), len(embedding_keys)
             assert client.get(receipt, headers=caller).json() == {"state": "reserved"}
@@ -649,8 +663,9 @@ def test_local_learning_retries_overload_before_graph_writes(acu_app, relay, mon
 
 @pytest.mark.parametrize("candidates,steps", [([], 0), ([correction("Actually, stop for this fixture only")], 1)])
 def test_router_empty_promotion_checkpoints_without_creating_a_graph(
-    acu_app, relay, monkeypatch, tmp_path, candidates, steps,
+    acu_app, relay, monkeypatch, tmp_path, candidates, steps, caplog,
 ):
+    caplog.set_level("INFO", logger="uvicorn.error.plugmem")
     accounts = tmp_path / "accounts.json"
     accounts.write_text('{"101":"one"}')
     key = "synthetic-router-lifecycle-key-fixture"
@@ -673,6 +688,11 @@ def test_router_empty_promotion_checkpoints_without_creating_a_graph(
         assert client.get(f"{path}/operations/{caller['Idempotency-Key']}", headers=caller).json() == {"state": "completed"}
         assert client.get("/api/v1/graphs", headers=headers("one")).json() == {"graphs": []}
     assert len(relay) == steps and all(call[1].endswith("/chat/completions") for call in relay)
+    outcome = "empty_decision" if candidates else "no_candidates"
+    assert caplog.text.count(f"semantic_written=0 procedural_written=0 outcome={outcome}") == 1
+    assert f"trigger=compact candidates={len(candidates)} extracted=0 status=200" in caplog.text
+    assert caplog.text.count("outcome=duplicate trigger=compact status=200") == 1
+    assert "stop for this fixture" not in caplog.text
 
 
 def test_router_promotion_multimodal_payload_reaches_console_without_detail(
@@ -994,7 +1014,8 @@ def test_missing_credentials_and_deferred_work_fail_closed(acu_app, relay):
 
 
 @pytest.mark.parametrize("local", [False, True, "enrolled"])
-def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay, monkeypatch, tmp_path, local):
+def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay, monkeypatch, tmp_path, local, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error.plugmem")
     from plugmem.config import LOCAL_EMBEDDING_MODEL
 
     accounts = tmp_path / "router-accounts.json"
@@ -1095,6 +1116,10 @@ def test_idle_preflights_exact_scope_and_reuses_scoped_checkpoint(acu_app, relay
         assert client.post(route, headers=auth, content=raw).status_code == 403
         assert client.get(receipt, headers=auth).json() == {"state": "completed"}
         assert calls == recorded
+    assert caplog.text.count("outcome=empty_decision trigger=idle candidates=1 extracted=0 status=200") == 1
+    assert caplog.text.count("outcome=duplicate trigger=idle status=200") == 1
+    assert "outcome=gate_rejected trigger=idle status=403" in caplog.text
+    assert grant not in caplog.text and "idle-fixture" not in caplog.text
 
 
 @pytest.mark.parametrize("failure", ["timeout", "redirect", "bad_response", "credential_echo", "denied"])

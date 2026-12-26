@@ -1,8 +1,6 @@
 """Memory insertion endpoints."""
 from __future__ import annotations
 
-import logging
-
 from fastapi import APIRouter, Depends, HTTPException
 
 from plugmem.api.auth import require_api_key
@@ -22,8 +20,6 @@ from plugmem.inference.promotion import InvalidPromotionOutput
 from plugmem.inference.retrieving import get_new_subgoal
 from plugmem.graph_manager import GraphManager
 
-logger = logging.getLogger(__name__)
-lifecycle_logger = logging.getLogger("uvicorn.error.plugmem")
 router = APIRouter(prefix="/graphs", tags=["memories"], dependencies=[Depends(require_api_key)])
 
 
@@ -55,10 +51,11 @@ def promote_router_memories(body: RouterPromotionRequest) -> MemoryInsertRespons
     try:
         extracted = extract_candidates(body.candidates, router=True).memories
     except InvalidPromotionOutput:
-        lifecycle_logger.warning("acu_mem_promotion operation=%s invalid_output", request.operation_id)
+        request.stats.outcome = "invalid_output"
         raise ACUInferenceError(502, "Invalid Router promotion output") from None
+    request.stats.extracted = len(extracted)
     if not extracted:
-        lifecycle_logger.info("acu_mem_promotion operation=%s semantic_written=0 procedural_written=0", request.operation_id)
+        request.stats.outcome = "empty_decision" if body.candidates else "no_candidates"
         return MemoryInsertResponse()
 
     structured = MemoryInsertRequest(
@@ -197,12 +194,10 @@ def _insert_structured(graph, body: MemoryInsertRequest, *, promotion: bool = Fa
             semantic_before = len(graph.semantic_nodes)
             procedural_before = len(graph.procedural_nodes)
             graph.insert(mem)
-            lifecycle_logger.info(
-                "acu_mem_promotion operation=%s semantic_written=%d procedural_written=%d",
-                request.operation_id,
-                len(graph.semantic_nodes) - semantic_before,
-                len(graph.procedural_nodes) - procedural_before,
-            )
+            request.stats.semantic_written = len(graph.semantic_nodes) - semantic_before
+            request.stats.procedural_written = len(graph.procedural_nodes) - procedural_before
+            written = request.stats.semantic_written + request.stats.procedural_written
+            request.stats.outcome = "written" if written else "no_growth"
             return MemoryInsertResponse(stats=graph.storage.get_graph_stats(graph.graph_id))
 
     # Apply insertion duplicate-detection thresholds if provided

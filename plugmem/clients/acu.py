@@ -35,6 +35,22 @@ class ACUInferenceError(RuntimeError):
 
 
 @dataclass
+class RouterStats:
+    started: float = field(default_factory=monotonic)
+    status: int = 500
+    outcome: str | None = None
+    candidates: int = 0
+    extracted: int = 0
+    semantic_written: int = 0
+    procedural_written: int = 0
+    semantic_selected: int = 0
+    procedural_selected: int = 0
+    history_semantic_selected: int = 0
+    history_procedural_selected: int = 0
+    injection_ready: bool = False
+
+
+@dataclass
 class ACURequest:
     tenant: str
     bearer: str | None = field(repr=False)
@@ -43,6 +59,7 @@ class ACURequest:
     ledger: ACULedger | None = None
     step: int = 0
     router_lifecycle: bool = False
+    stats: RouterStats = field(default_factory=RouterStats, init=False)
     embedding_role: str | None = None
     embedding_deadline: float | None = None
     graph_write_started: bool = False
