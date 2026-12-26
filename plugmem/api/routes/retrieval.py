@@ -23,7 +23,6 @@ from plugmem.graph_manager import GraphManager
 
 
 logger = logging.getLogger(__name__)
-lifecycle_logger = logging.getLogger("uvicorn.error.plugmem")
 
 
 def _now_iso() -> str:
@@ -214,7 +213,7 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
         if history_graph is not None:
             graph = history_graph
         elif request and request.router_lifecycle:
-            _log_router_recall(request.operation_id, {})
+            request.stats.outcome = "no_graph"
             return RetrieveResponse(mode="semantic_memory", reasoning_prompt=[], variables={})
         else:
             raise
@@ -264,21 +263,18 @@ def retrieve(graph_id: str, body: RetrieveRequest) -> RetrieveResponse:
         _write_audit(graph, endpoint="retrieve", body=body, audit=audit, mode=mode, n_messages=len(messages),
                      observation_embedding=result.get("observation_embedding"))
     if request and request.router_lifecycle:
-        _log_router_recall(request.operation_id, audit)
+        stats = request.stats
+        stats.semantic_selected = len(audit.get("selected_semantic_ids") or ())
+        stats.procedural_selected = len(audit.get("selected_procedural_ids") or ())
+        stats.history_semantic_selected = len(audit.get("history_semantic_ids") or ())
+        stats.history_procedural_selected = len(audit.get("history_procedural_ids") or ())
+        stats.injection_ready = any(
+            isinstance(value, str) and value.strip() and value not in ("No relevant fact", "No relevant experiences")
+            for value in (variables.get("semantic_memory"), variables.get("procedural_memory"))
+        )
+        stats.outcome = "hit" if stats.injection_ready else "miss"
 
     return RetrieveResponse(mode=mode, reasoning_prompt=messages, variables=variables)
-
-
-def _log_router_recall(operation_id: str | None, audit: Dict[str, Any]) -> None:
-    lifecycle_logger.info(
-        "acu_mem_recall operation=%s semantic_selected=%d procedural_selected=%d "
-        "history_semantic_selected=%d history_procedural_selected=%d",
-        operation_id,
-        len(audit.get("selected_semantic_ids") or ()),
-        len(audit.get("selected_procedural_ids") or ()),
-        len(audit.get("history_semantic_ids") or ()),
-        len(audit.get("history_procedural_ids") or ()),
-    )
 
 
 @router.post("/{graph_id}/reason", response_model=ReasonResponse)
